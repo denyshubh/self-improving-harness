@@ -1,0 +1,23 @@
+[project]
+name = "console"
+version = "0.1.0"
+description = "Operator console: FastAPI backend with a light server-rendered UI."
+requires-python = "==3.15.*"
+dependencies = [
+    "controlplane",
+    "evolve",
+    "harness-core",
+    "fastapi==0.165.0",
+    "uvicorn==0.55.0",
+    "jinja2==3.1.6",
+    "python-multipart==0.0.34",
+]
+
+[build-system]
+requires = ["uv_build==0.13.10"]
+build-backend = "uv_build"
+
+[tool.uv.sources]
+harness-core = { workspace = true }
+controlplane = { workspace = true }
+evolve = { workspace = true }

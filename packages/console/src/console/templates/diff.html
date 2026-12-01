@@ -1,0 +1,9 @@
+{% extends "base.html" %}
+{% block body %}
+<h1>Diff <code>{{ a }}</code> → <code>{{ b }}</code></h1>
+{% for name, text in files.items() %}
+<h2>{{ name }}</h2>
+<div class="panel">{% if text %}<pre>{% for line in text.splitlines() %}<span class="{{ 'add' if line.startswith('+') else ('del' if line.startswith('-') else '') }}">{{ line }}</span>
+{% endfor %}</pre>{% else %}<span class="muted">identical</span>{% endif %}</div>
+{% endfor %}
+{% endblock %}

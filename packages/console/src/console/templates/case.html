@@ -1,0 +1,51 @@
+{% extends "base.html" %}
+{% block body %}
+<h1>{{ record.case_id }} <span class="muted">rollout #{{ record.seq }}</span></h1>
+<div class="cols">
+  <div class="panel"><h2 style="margin-top:0">Exception</h2>
+    <table>{% for key, value in exception.items() %}<tr><th>{{ key }}</th><td>{{ value }}</td></tr>{% endfor %}</table>
+  </div>
+  <div class="panel"><h2 style="margin-top:0">Proposed resolution</h2>
+    {% if record.submission %}
+    <table>
+      <tr><th>Categories</th><td>{{ record.submission.categories|join(", ") }}</td></tr>
+      {% for name, ids in record.submission.matched.items() %}<tr><th>Matched {{ name }}</th><td>{{ ids|join(", ") or "none" }}</td></tr>{% endfor %}
+      <tr><th>Adjustment</th><td>{{ record.submission.adjustment_minor }} {{ record.submission.currency }} (minor units)</td></tr>
+      <tr><th>Confidence</th><td>{{ record.submission.confidence }}</td></tr>
+      <tr><th>Rationale</th><td>{{ record.submission.rationale }}</td></tr>
+    </table>
+    {% else %}<span class="bad">No resolution was submitted.</span>{% endif %}
+  </div>
+  <div class="panel"><h2 style="margin-top:0">Verifier result</h2>
+    <table>
+      <tr><th>Result</th><td class="{{ 'good' if record.passed else 'bad' }}">{{ "pass" if record.passed else "fail" }}: {{ record.reason }}</td></tr>
+      <tr><th>Detail</th><td>{{ record.detail }}</td></tr>
+      <tr><th>Force-match</th><td>{{ "yes" if record.force_match else "no" }}</td></tr>
+      <tr><th>Invariants</th><td>{{ record.invariants|join(", ") or "none violated" }}</td></tr>
+      <tr><th>Stopped</th><td>{{ record.stop_reason }}</td></tr>
+      <tr><th>Harness</th><td><a href="/registry/{{ record.harness_version }}"><code>{{ record.harness_version }}</code></a></td></tr>
+      <tr><th>Model / seed</th><td>{{ record.model }} / {{ record.seed }}</td></tr>
+      <tr><th>Turns / tokens</th><td>{{ record.turns }} / {{ "{:,}".format(record.total_tokens) }} ({{ record.latency_s }} s)</td></tr>
+    </table>
+  </div>
+</div>
+{% if record.submission %}
+<h2>Evidence</h2>
+<div class="panel"><table><tr><th>Tool</th><th>Reference</th><th>Note</th></tr>
+{% for e in record.submission.evidence %}<tr><td><code>{{ e.tool }}</code></td><td>{{ e.reference }}</td><td>{{ e.note }}</td></tr>{% endfor %}
+</table></div>
+{% endif %}
+{% if record.hook_errors %}
+<h2>Harness hook errors</h2>
+<div class="panel"><pre>{{ record.hook_errors|tojson(indent=1) }}</pre></div>
+{% endif %}
+<h2>Trajectory</h2>
+<div class="panel"><table><tr><th>Turn</th><th>Event</th><th>Detail</th></tr>
+{% for e in record.events %}
+<tr><td class="num">{{ e.turn }}</td><td>{{ e.type }}{% if e.name %} <code>{{ e.name }}</code>{% endif %}</td>
+<td><pre>{% if e.type == "model" %}{{ e.text }}{% for c in e.tool_calls %}{{ c.name }}({{ c.args|tojson }})
+{% endfor %}[{{ e.input_tokens }} in / {{ e.output_tokens }} out]{% elif e.type == "tool" %}{{ e.args|tojson }}
+-> {{ e.status }}: {{ e.content[:1500] }}{% else %}{{ e|tojson }}{% endif %}</pre></td></tr>
+{% endfor %}
+</table></div>
+{% endblock %}

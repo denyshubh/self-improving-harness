@@ -1,0 +1,17 @@
+[project]
+name = "harness-core"
+version = "0.1.0"
+description = "Four-module harness contract, sandbox, loader and LangChain adapter."
+requires-python = "==3.15.*"
+dependencies = [
+    "langchain==1.5.2",
+    "langchain-core==1.8.5",
+    "langgraph==1.2.24",
+    "pydantic==2.14.4",
+    "opentelemetry-api==1.45.2",
+    "opentelemetry-sdk==1.45.2",
+]
+
+[build-system]
+requires = ["uv_build==0.13.10"]
+build-backend = "uv_build"

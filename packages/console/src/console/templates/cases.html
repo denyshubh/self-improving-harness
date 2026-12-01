@@ -1,0 +1,24 @@
+{% extends "base.html" %}
+{% block body %}
+<h1>Cases</h1>
+<form class="inline" method="get">
+  <input type="text" name="version" placeholder="harness version" value="{{ version }}">
+  <input type="text" name="split" placeholder="split" value="{{ split }}">
+  <label><input type="checkbox" name="failed" value="true" {% if failed %}checked{% endif %}> failed only</label>
+  <button>Filter</button>
+</form>
+<div class="panel" style="margin-top:14px">
+<table>
+<tr><th>Rollout</th><th>Case</th><th>Split</th><th>Version</th><th>Model</th><th class="num">Seed</th><th>Verifier</th><th>Stopped</th><th class="num">Turns</th><th class="num">Tokens</th></tr>
+{% for r in records %}
+<tr>
+  <td><a href="/cases/{{ r.seq }}">#{{ r.seq }}</a></td><td>{{ r.case_id }}</td><td>{{ r.split }}</td>
+  <td><code>{{ r.harness_version }}</code></td><td>{{ r.model }}</td><td class="num">{{ r.seed }}</td>
+  <td class="{{ 'good' if r.passed else 'bad' }}">{{ r.reason }}</td><td>{{ r.stop_reason }}</td>
+  <td class="num">{{ r.turns }}</td><td class="num">{{ "{:,}".format(r.total_tokens) }}</td>
+</tr>
+{% else %}<tr><td colspan="10" class="muted">No rollouts match.</td></tr>
+{% endfor %}
+</table>
+</div>
+{% endblock %}

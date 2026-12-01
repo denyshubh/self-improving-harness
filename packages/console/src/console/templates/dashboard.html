@@ -1,0 +1,35 @@
+{% extends "base.html" %}
+{% block body %}
+<h1>Dashboard</h1>
+{% if pending %}
+<div class="panel"><strong class="warn">{{ pending|length }} promotion(s) waiting for approval</strong>
+  <ul>{% for a in pending %}<li><a href="/runs/{{ a.run_id }}">{{ a.run_id }}</a>: candidate <a href="/registry/{{ a.version_id }}"><code>{{ a.version_id }}</code></a></li>{% endfor %}</ul>
+</div>
+{% endif %}
+<h2>Scores by harness version</h2>
+<div class="panel">
+{% if rows %}
+<table>
+<tr><th>Version</th><th>Status</th><th>Split</th><th>Model</th><th class="num">Accuracy</th><th class="num">Force-match</th><th class="num">Tokens / solved</th><th></th><th class="num">Seeds</th></tr>
+{% for r in rows %}
+<tr>
+  <td><a href="/registry/{{ r.version }}"><code>{{ r.version }}</code></a>{% if r.default %} <span class="tag">default</span>{% endif %}</td>
+  <td>{{ r.status }}</td><td>{{ r.split }}</td><td>{{ r.model }}</td>
+  <td class="num">{{ "%.1f"|format(100 * r.accuracy) }}% <span class="muted">± {{ "%.1f"|format(100 * r.accuracy_spread) }}</span></td>
+  <td class="num">{{ "%.1f"|format(100 * r.force_match) }}%</td>
+  <td class="num">{% if r.tokens_per_solved %}{{ "{:,.0f}".format(r.tokens_per_solved) }}{% else %}n/a{% endif %}</td>
+  <td style="width:140px">{% if r.tokens_per_solved %}<div class="bar" style="width:{{ (100 * r.tokens_per_solved / max_tokens)|round|int }}%"></div>{% endif %}</td>
+  <td class="num">{{ r.seeds }}</td>
+</tr>
+{% endfor %}
+</table>
+{% else %}<span class="muted">No scores recorded yet. Run <code>recon run --split validation</code> or start an evolution run.</span>{% endif %}
+</div>
+<h2>Integrity</h2>
+<div class="panel">
+  {% for name, report in chains.items() %}
+  <div>{{ name }} hash chain: {% if report.ok %}<span class="good">intact</span>{% else %}<span class="bad">BROKEN at row {{ report.first_bad_seq }}</span>{% endif %}
+  <span class="muted">({{ report.rows }} rows, head <code>{{ report.head[:16] }}</code>)</span></div>
+  {% endfor %}
+</div>
+{% endblock %}

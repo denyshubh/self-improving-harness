@@ -1,0 +1,72 @@
+[project]
+name = "recon-agent"
+version = "0.1.0"
+description = "Self-improving reconciliation agent: a LangChain task agent whose harness evolves behind a deterministic verifier."
+readme = "README.md"
+requires-python = "==3.15.*"
+dependencies = [
+    "harness-core",
+    "recon-taskpack",
+    "controlplane",
+    "evolve",
+    "console",
+]
+
+[dependency-groups]
+dev = [
+    "pytest==9.2.0",
+    "pytest-cov==7.1.0",
+    "coverage==7.18.0",
+    "ruff==0.17.6",
+    "pyright==1.1.414",
+    "httpx==0.29.0",
+]
+
+[tool.uv]
+required-version = "==0.13.10"
+package = false
+
+[tool.uv.workspace]
+members = ["packages/*"]
+
+[tool.uv.sources]
+harness-core = { workspace = true }
+recon-taskpack = { workspace = true }
+controlplane = { workspace = true }
+evolve = { workspace = true }
+console = { workspace = true }
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = "-q --strict-markers"
+filterwarnings = ["error::DeprecationWarning:harness_core", "error::DeprecationWarning:evolve"]
+
+[tool.coverage.run]
+branch = true
+source = ["harness_core", "recon_taskpack", "controlplane", "evolve", "console"]
+
+[tool.coverage.report]
+show_missing = true
+skip_covered = true
+
+[tool.ruff]
+line-length = 140
+target-version = "py315"
+src = ["packages/*/src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "SIM", "S", "BLE", "C4", "RUF", "PT"]
+ignore = ["S101", "E501"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S", "BLE"]
+"packages/harness-core/src/harness_core/seed/*" = ["ARG"]
+
+[tool.pyright]
+include = ["packages"]
+venvPath = "."
+venv = ".venv"
+pythonVersion = "3.15"
+typeCheckingMode = "standard"
+reportMissingTypeStubs = false

@@ -1,0 +1,46 @@
+{% extends "base.html" %}
+{% block body %}
+<h1>Run {{ run_id }}</h1>
+{% for a in pending %}
+<div class="panel"><strong class="warn">Waiting for approval:</strong> candidate <a href="/registry/{{ a.version_id }}"><code>{{ a.version_id }}</code></a>
+  (module {{ a.evidence.module }}, parent <a href="/diff?a={{ a.evidence.parent }}&b={{ a.version_id }}">diff</a>)
+  <pre class="muted" style="margin-top:8px">{{ a.evidence.diff }}</pre>
+  {% if mutations_enabled %}
+  <form class="inline" method="post" action="/approvals/{{ a.run_id }}/{{ a.version_id }}">
+    <input type="text" name="comment" placeholder="comment (optional)">
+    <button class="primary" name="decision" value="approve">Approve and promote</button>
+    <button name="decision" value="reject">Reject</button>
+  </form>
+  {% else %}<p class="muted">Set <code>RECON_CONSOLE_TOKEN</code> to approve here, or use <code>recon evolve approve {{ a.run_id }}</code>.</p>{% endif %}
+</div>
+{% endfor %}
+{% for round, events in rounds.items() %}
+<h2>Round {{ round }}</h2>
+<div class="panel"><table><tr><th>Time</th><th>Stage</th><th>Detail</th></tr>
+{% for e in events %}
+<tr><td class="muted">{{ e.ts[11:19] }}</td><td>{{ e.stage }}</td><td>
+{% if e.stage == "diagnosed" %}
+  <table><tr><th>Cluster</th><th>Signature</th><th class="num">Count</th><th class="num">Share</th><th>Label</th><th>Module</th><th>Examples</th></tr>
+  {% for c in e.clusters %}<tr><td>{{ c.cluster_id }}{% if c.cluster_id == e.target %} <span class="tag">target</span>{% endif %}</td><td>{{ c.signature }}</td><td class="num">{{ c.count }}</td>
+  <td class="num">{{ "%.0f"|format(100 * c.share) }}%</td><td>{{ c.label }} <span class="muted">({{ c.labelled_by }})</span></td><td>{{ c.suspect_module or "" }}</td><td>{{ c.example_case_ids|join(", ") }}</td></tr>{% endfor %}
+  </table><span class="muted">{{ "{:,}".format(e.tokens) }} search tokens</span>
+{% elif e.stage in ("proposed", "proposal_rejected") %}
+  module <strong>{{ e.module }}</strong>, {{ e.changed_lines }} changed lines (budget {{ e.budget }}), {{ "{:,}".format(e.tokens) }} search tokens
+  {% if e.version %}, candidate <a href="/registry/{{ e.version }}"><code>{{ e.version }}</code></a>{% endif %}
+  {% if e.issues %}<div class="bad">{{ e.issues|join("; ") }}</div>{% endif %}
+  {% if e.diff %}<pre>{{ e.diff }}</pre>{% endif %}
+{% elif e.stage == "gated" %}
+  <span class="{{ 'good' if e.passed else 'bad' }}">gate {{ "passed" if e.passed else "failed" }}</span>
+  validation {{ "%.1f"|format(100 * e.pass_rate) }}% vs parent {{ "%.1f"|format(100 * e.parent_pass_rate) }}%
+  {% if e.failed_checks %}<span class="bad">failed: {{ e.failed_checks|join(", ") }}</span>{% endif %}
+  <span class="muted">{{ "{:,}".format(e.tokens) }} search tokens</span>
+{% elif e.stage == "evaluated" %}
+  <code>{{ e.version }}</code> dev {{ "%.1f"|format(100 * e.dev.pass_rate) }}% <span class="muted">{{ "{:,}".format(e.tokens) }} search tokens</span>
+{% else %}
+  <pre>{{ e|tojson }}</pre>
+{% endif %}
+</td></tr>
+{% endfor %}
+</table></div>
+{% endfor %}
+{% endblock %}

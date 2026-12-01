@@ -1,0 +1,21 @@
+{% extends "base.html" %}
+{% block body %}
+<h1>Harness registry</h1>
+<form class="inline" method="get" action="/diff">
+  <input type="text" name="a" placeholder="version A"><input type="text" name="b" placeholder="version B"><button>Diff any two</button>
+  <a href="/registry/export">Export lineage (JSON)</a>
+</form>
+<div class="panel" style="margin-top:14px"><table>
+<tr><th>Version</th><th>Parent</th><th>Module</th><th>Status</th><th>Approver</th><th>Created by</th><th>Created</th><th></th></tr>
+{% for v in versions %}
+<tr>
+  <td><a href="/registry/{{ v.version_id }}"><code>{{ v.version_id }}</code></a>{% if v.is_default %} <span class="tag">default</span>{% endif %}</td>
+  <td>{% if v.parent_id %}<code>{{ v.parent_id }}</code>{% endif %}</td><td>{{ v.module or "" }}</td>
+  <td class="{{ 'good' if v.status == 'promoted' else ('bad' if v.status in ('rejected', 'rolled_back') else '') }}">{{ v.status }}</td>
+  <td>{{ v.approver or "" }}</td><td>{{ v.created_by }}</td><td class="muted">{{ v.created_at[:19] }}</td>
+  <td>{% if mutations_enabled and not v.is_default and v.status in ("promoted", "rolled_back") %}
+    <form method="post" action="/registry/{{ v.version_id }}/rollback"><button>Roll back to this</button></form>{% endif %}</td>
+</tr>
+{% endfor %}
+</table></div>
+{% endblock %}

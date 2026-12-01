@@ -1,0 +1,8 @@
+{% extends "base.html" %}
+{% block body %}
+<h1>Evolution runs</h1>
+<div class="panel"><table><tr><th>Run</th><th>Started</th><th>Last stage</th><th class="num">Events</th></tr>
+{% for r in runs %}<tr><td><a href="/runs/{{ r.run_id }}">{{ r.run_id }}</a></td><td>{{ r.started }}</td><td>{{ r.last }}</td><td class="num">{{ r.events }}</td></tr>
+{% else %}<tr><td colspan="4" class="muted">No runs yet. Start one with <code>recon evolve start</code>.</td></tr>{% endfor %}
+</table></div>
+{% endblock %}

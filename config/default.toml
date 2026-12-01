@@ -1,0 +1,58 @@
+# Recon Agent configuration. Override any key with RECON_<SECTION>__<KEY> or a .env file.
+# Secrets never go here: export ANTHROPIC_API_KEY in the environment.
+
+[paths]
+var_dir = "var"
+
+[taskpack]
+factory = "recon_taskpack.pack:ReconTaskPack"
+page_size = 10
+
+[models]
+provider = "anthropic"            # "anthropic" or "simulated" (offline test double)
+task = "claude-sonnet-5-5"        # recon task agent (primary)
+transfer = "claude-haiku-5-5"     # zero-shot transfer test
+optimizer = "claude-opus-5-5"     # diagnoser and proposer
+task_effort = "medium"
+transfer_effort = "medium"
+optimizer_effort = "high"
+max_output_tokens = 16000
+request_timeout_s = 600.0
+sdk_max_retries = 2
+prompt_caching = true
+
+[runtime]
+max_turns = 30
+max_tokens_per_case = 400000
+
+[runner]
+concurrency = 4
+n_seeds = 3
+max_infra_retries = 4
+backoff_base_s = 2.0
+backoff_max_s = 60.0
+max_tokens_per_batch = 30000000
+
+[evolution]
+max_rounds = 8
+search_token_budget = 120000000
+diff_budget_start = 60
+diff_budget_decay = 0.8
+diff_budget_min = 15
+max_clusters = 5
+proposer_attempts = 2
+proposer_max_model_calls = 30
+diagnoser = "llm"                 # "llm" or "heuristic"
+scheduler = "bandit"              # "bandit" or "largest"
+best_of_n_max = 5
+
+[gate]
+max_mean_tokens_per_case = 80000
+min_improvement = 0.0
+
+[telemetry]
+exporter = "none"                 # "none" or "console"
+
+[console]
+host = "127.0.0.1"
+port = 8321

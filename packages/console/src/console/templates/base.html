@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{% block title %}Recon Agent console{% endblock %}</title>
+<style>
+:root { --bg:#fbfbfa; --panel:#fff; --ink:#1c1f23; --muted:#667085; --line:#e3e5e8; --accent:#1f5fbf; --good:#1a7f4b; --bad:#b42318; --warn:#b54708; }
+@media (prefers-color-scheme: dark) { :root { --bg:#15171a; --panel:#1d2024; --ink:#e8eaed; --muted:#9aa3af; --line:#2e3238; --accent:#7fb0ff; --good:#5fd39a; --bad:#ff8a7a; --warn:#f5b66b; } }
+* { box-sizing: border-box; }
+body { margin:0; font:15px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; background:var(--bg); color:var(--ink); }
+header { display:flex; gap:24px; align-items:baseline; padding:14px 28px; border-bottom:1px solid var(--line); background:var(--panel); flex-wrap:wrap; }
+header strong { font-size:16px; }
+nav a { margin-right:16px; }
+a { color:var(--accent); text-decoration:none; } a:hover { text-decoration:underline; }
+main { max-width:1180px; margin:0 auto; padding:24px 28px 60px; }
+h1 { font-size:22px; margin:0 0 16px; } h2 { font-size:16px; margin:28px 0 10px; }
+.panel { background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:16px; margin-bottom:16px; overflow-x:auto; }
+table { border-collapse:collapse; width:100%; font-variant-numeric:tabular-nums; }
+th, td { text-align:left; padding:7px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+th { font-size:12px; text-transform:uppercase; letter-spacing:.04em; color:var(--muted); font-weight:600; }
+td.num, th.num { text-align:right; }
+code, pre { font:13px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace; }
+pre { margin:0; white-space:pre-wrap; word-break:break-word; }
+.tag { display:inline-block; padding:1px 8px; border-radius:999px; font-size:12px; border:1px solid var(--line); color:var(--muted); }
+.good { color:var(--good); } .bad { color:var(--bad); } .warn { color:var(--warn); } .muted { color:var(--muted); }
+.cols { display:grid; grid-template-columns:repeat(auto-fit, minmax(300px, 1fr)); gap:16px; }
+.bar { height:8px; background:var(--accent); border-radius:4px; min-width:2px; }
+.add { color:var(--good); } .del { color:var(--bad); }
+form.inline { display:flex; gap:8px; flex-wrap:wrap; align-items:center; margin-top:10px; }
+input[type=text] { padding:6px 8px; border:1px solid var(--line); border-radius:6px; background:var(--bg); color:var(--ink); min-width:220px; }
+button { padding:6px 14px; border-radius:6px; border:1px solid var(--line); background:var(--panel); color:var(--ink); cursor:pointer; font:inherit; }
+button.primary { background:var(--accent); border-color:var(--accent); color:#fff; }
+</style>
+</head>
+<body>
+<header>
+  <strong>Recon Agent</strong>
+  <nav><a href="/">Dashboard</a><a href="/cases">Cases</a><a href="/runs">Runs</a><a href="/registry">Registry</a></nav>
+  <span class="muted">default harness: <code>{{ default_version or "none" }}</code></span>
+</header>
+<main>{% block body %}{% endblock %}</main>
+</body>
+</html>

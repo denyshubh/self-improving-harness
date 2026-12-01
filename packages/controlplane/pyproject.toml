@@ -1,0 +1,13 @@
+[project]
+name = "controlplane"
+version = "0.1.0"
+description = "Control plane: append-only trace store, harness registry and promotion gate."
+requires-python = "==3.15.*"
+dependencies = [
+    "pydantic==2.14.4",
+    "pyarrow==26.0.1",
+]
+
+[build-system]
+requires = ["uv_build==0.13.10"]
+build-backend = "uv_build"

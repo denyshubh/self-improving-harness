@@ -1,0 +1,26 @@
+{% extends "base.html" %}
+{% block body %}
+<h1><code>{{ view.version_id }}</code> <span class="tag">{{ view.status }}</span>{% if view.is_default %} <span class="tag">default</span>{% endif %}</h1>
+<div class="cols">
+  <div class="panel"><table>
+    <tr><th>Parent</th><td>{% if view.parent_id %}<a href="/registry/{{ view.parent_id }}"><code>{{ view.parent_id }}</code></a> (<a href="/diff?a={{ view.parent_id }}&b={{ view.version_id }}">diff</a>){% else %}none (seed){% endif %}</td></tr>
+    <tr><th>Module touched</th><td>{{ view.module or "n/a" }}</td></tr>
+    <tr><th>Approver</th><td>{{ view.approver or "n/a" }}</td></tr>
+    <tr><th>Created by</th><td>{{ view.created_by }} at {{ view.created_at[:19] }}</td></tr>
+    <tr><th>Lineage</th><td>{% for v in lineage %}<a href="/registry/{{ v.version_id }}"><code>{{ v.version_id }}</code></a>{% if not loop.last %} → {% endif %}{% endfor %}</td></tr>
+    <tr><th>Rollouts</th><td><a href="/cases?version={{ view.version_id }}">view cases</a></td></tr>
+  </table></div>
+  <div class="panel"><h2 style="margin-top:0">Scores</h2><table><tr><th>Split @ model</th><th class="num">Accuracy</th><th class="num">Force-match</th><th class="num">Tokens / case</th></tr>
+    {% for key, s in view.scores.items() %}<tr><td>{{ key }}</td><td class="num">{{ "%.1f"|format(100 * s.pass_rate) }}% ± {{ "%.1f"|format(100 * s.pass_rate_spread) }}</td>
+    <td class="num">{{ "%.1f"|format(100 * s.force_match_rate) }}%</td><td class="num">{{ "{:,.0f}".format(s.tokens_per_case) }}</td></tr>
+    {% else %}<tr><td colspan="4" class="muted">none recorded</td></tr>{% endfor %}</table></div>
+</div>
+{% if view.diagnosis %}<h2>Diagnosis that motivated it</h2><div class="panel"><pre>{{ view.diagnosis|tojson(indent=1) }}</pre></div>{% endif %}
+{% if view.gate %}<h2>Gate</h2><div class="panel"><table><tr><th>Check</th><th>Result</th><th>Detail</th></tr>
+{% for c in view.gate.checks %}<tr><td>{{ c.name }}</td><td class="{{ 'good' if c.passed else 'bad' }}">{{ "pass" if c.passed else "fail" }}</td><td>{{ c.detail }}</td></tr>{% endfor %}</table></div>{% endif %}
+{% if view.diff %}<h2>Diff from parent</h2><div class="panel"><pre>{{ view.diff }}</pre></div>{% endif %}
+<h2>Audit history</h2>
+<div class="panel"><table><tr><th>When</th><th>Event</th><th>Actor</th><th>Run</th><th></th></tr>
+{% for h in view.history %}<tr><td class="muted">{{ h.ts[:19] }}</td><td>{{ h.kind }}</td><td>{{ h.actor }}</td><td>{% if h.run_id %}<a href="/runs/{{ h.run_id }}">{{ h.run_id }}</a>{% endif %}</td><td>{{ h.reason or h.decision or "" }}</td></tr>{% endfor %}
+</table></div>
+{% endblock %}
