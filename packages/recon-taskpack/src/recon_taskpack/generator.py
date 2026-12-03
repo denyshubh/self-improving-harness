@@ -21,7 +21,7 @@ from recon_taskpack import rules
 from recon_taskpack.models import Category, Comparison, GroundTruth
 from recon_taskpack.store import DATA_FILENAME, LABELS_FILENAME, LABELS_SCHEMA, SCHEMA
 
-GENERATOR_VERSION = 1
+GENERATOR_VERSION = 2
 SPLIT_SIZES = {"dev": 60, "validation": 40, "test_id": 100, "test_ood": 60}
 BASE_DATE = date(2026, 3, 2)
 CASES_PER_MERCHANT = 5
@@ -59,8 +59,13 @@ class GeneratorConfig:
     seed: int = 20261130
     split_sizes: dict[str, int] = field(default_factory=lambda: dict(SPLIT_SIZES))
     escalate_share: float = 0.10
-    captures_per_day: tuple[int, int] = (8, 24)
-    high_volume_captures: tuple[int, int] = (45, 80)
+    # Heavy days need more sequential lookups than a short turn limit allows; light days do not.
+    captures_per_day: tuple[int, int] = (65, 100)
+    bank_noise_per_day: tuple[int, int] = (60, 90)
+    light_share: float = 0.10
+    light_captures_per_day: tuple[int, int] = (10, 25)
+    light_bank_noise_per_day: tuple[int, int] = (3, 8)
+    high_volume_captures: tuple[int, int] = (100, 125)
     context_captures: tuple[int, int] = (3, 6)
 
 
@@ -270,7 +275,12 @@ def _build_case(world: _World, rng: random.Random, config: GeneratorConfig, spec
     funding_currency = "USD" if is_fx else currency
     kinds = spec.kinds
     comparison = S2B if kinds[0] in S2B_KINDS or (kinds[0] == "decoy_plain" and rng.random() < 0.5) else L2S
-    low, high = config.high_volume_captures if spec.flavour == "high_volume" else config.captures_per_day
+    light = spec.flavour != "high_volume" and rng.random() < config.light_share
+    noise_range = config.light_bank_noise_per_day if light else config.bank_noise_per_day
+    if spec.flavour == "high_volume":
+        low, high = config.high_volume_captures
+    else:
+        low, high = config.light_captures_per_day if light else config.captures_per_day
     counts = {offset: rng.randint(*config.context_captures) for offset in WINDOW}
     counts[0] = rng.randint(low, high)
     days = _new_days(world, rng, merchant, case_day, currency, counts)
@@ -331,7 +341,7 @@ def _build_case(world: _World, rng: random.Random, config: GeneratorConfig, spec
     if merchant["net"]:
         _, percent_bps, fixed_fee = merchant["plan"]
         for entry in days.values():
-            entry.fee = rules.schedule_fee(entry.gross, len(entry.lines), percent_bps, fixed_fee) + entry.fee_delta
+            entry.fee = rules.schedule_fee([amount for _, amount in entry.lines], percent_bps, fixed_fee) + entry.fee_delta
         if "fee_netting" in kinds:
             adjustment -= today.fee
             truth_settlement.append(today.batch_id)
@@ -430,8 +440,41 @@ def _build_case(world: _World, rng: random.Random, config: GeneratorConfig, spec
         if explained != variance:
             raise AssertionError(f"generator bug: {kinds} explains {explained}, variance is {variance}")
 
+    # Unrelated activity on the same bank account. IDs are then reassigned in shuffled
+    # order so neither position on a page nor ID order reveals which lines are deposits.
+    noise_lines: list[dict[str, Any]] = []
+    for entry in days.values():
+        for _ in range(rng.randint(*noise_range)):
+            credit = rng.random() < 0.6
+            line = _deposit(
+                world, merchant, rules.add_days(entry.day, merchant["lag"]), rng.randrange(1_000, 900_000) * (1 if credit else -1),
+                "other_credit" if credit else "other_debit", f"{'WIRE IN' if credit else 'ACH OUT'} {rng.getrandbits(24):06X}",
+            )  # fmt: skip
+            noise_lines.append(line)
+    every_line = [*all_funding, *noise_lines]
+    new_ids = sorted(line["bank_line_id"] for line in every_line)
+    rng.shuffle(every_line)
+    remap = {line["bank_line_id"]: new_id for line, new_id in zip(every_line, new_ids, strict=True)}
+    for line in every_line:
+        line["bank_line_id"] = remap[line["bank_line_id"]]
+    truth_bank = [remap[line_id] for line_id in truth_bank]
+    for entry in days.values():
+        rng.shuffle(entry.lines)
+
     world.rows["ledger"] += [tuple(row.values()) for row in historical]
     _write_days(world, rng, merchant, days, currency, funding_currency)
+    world.rows["bank_lines"] += [
+        (
+            line["bank_line_id"],
+            merchant["merchant_id"],
+            line["value_date"],
+            line["amount_minor"],
+            funding_currency,
+            line["line_type"],
+            line["reference"],
+        )
+        for line in noise_lines
+    ]
     for other in merchant["currencies"]:
         if other != currency:  # unrelated activity in the merchant's other currencies
             noise = _new_days(world, rng, merchant, case_day, other, {o: rng.randint(2, 5) for o in WINDOW})

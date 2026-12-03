@@ -6,6 +6,7 @@ which opens the file in SQLite read-only mode, so no tool can write to it (FR-4)
 Ground-truth labels are never stored here.
 """
 
+import hashlib
 import json
 import math
 import sqlite3
@@ -57,12 +58,34 @@ CREATE TABLE labels (
 """
 
 MAX_PAGE_SIZE = 50
+ACQUIRER_LINE_TYPES = ("deposit", "chargeback_debit")
+
+
+class InvalidCursor(ValueError):
+    """A paging cursor that does not belong to the query it was sent with."""
+
+
+def page_cursor(scope: str, page: int) -> str:
+    """Opaque cursor for a page of a query. It cannot be guessed from a page number."""
+    return "cur_" + hashlib.sha256(f"{scope}|{page}".encode()).hexdigest()[:16]
+
+
+def ledger_scope(merchant_id: str, business_date: str, currency: str | None) -> str:
+    return f"ledger|{merchant_id}|{business_date}|{currency or ''}"
+
+
+def lines_scope(batch_id: str) -> str:
+    return f"lines|{batch_id}"
+
+
+def bank_scope(merchant_id: str, date_from: str, date_to: str) -> str:
+    return f"bank|{merchant_id}|{date_from}|{date_to}"
 
 
 class ReadOnlyStore:
     """Read-only, paged access to the public data. Safe to share across threads."""
 
-    def __init__(self, path: Path, page_size: int = 10) -> None:
+    def __init__(self, path: Path, page_size: int = 5) -> None:
         self.path = Path(path)
         if not self.path.is_file():
             raise FileNotFoundError(f"data store not found: {self.path}")
@@ -85,17 +108,31 @@ class ReadOnlyStore:
         rows = self._rows(sql, params)
         return rows[0] if rows else None
 
-    def _page(self, sql: str, params: tuple[Any, ...], page: int) -> dict[str, Any]:
+    def _page(self, sql: str, params: tuple[Any, ...], cursor: str | None, scope: str) -> dict[str, Any]:
+        """One page of a query. Pages are reached only by following ``next_cursor``."""
         with self._connect() as connection:
             total = connection.execute(f"SELECT COUNT(*) FROM ({sql})", params).fetchone()[0]  # noqa: S608
             total_pages = max(1, math.ceil(total / self.page_size))
-            page = max(1, min(int(page), total_pages))
+            page = 1
+            if cursor:
+                page = next((p for p in range(2, total_pages + 1) if page_cursor(scope, p) == cursor), 0)
+                if not page:
+                    raise InvalidCursor("cursor is not valid for this query; start again without a cursor")
             rows = connection.execute(
                 f"{sql} LIMIT ? OFFSET ?",
                 (*params, self.page_size, (page - 1) * self.page_size),
             )
             items = [dict(row) for row in rows]
-        return {"items": items, "page": page, "total_pages": total_pages, "total_items": total}
+        return {
+            "items": items,
+            "total_items": total,
+            "next_cursor": page_cursor(scope, page + 1) if page < total_pages else None,
+        }
+
+    def cursors(self, scope: str, total_items: int) -> list[str | None]:
+        """Cursor for every page of a query, first page first. For the solver and simulation."""
+        pages = max(1, math.ceil(total_items / self.page_size))
+        return [None, *(page_cursor(scope, p) for p in range(2, pages + 1))]
 
     def manifest(self) -> dict[str, Any]:
         return {row["key"]: json.loads(row["value"]) for row in self._rows("SELECT key, value FROM manifest")}
@@ -118,14 +155,12 @@ class ReadOnlyStore:
     def ledger_entry(self, ledger_id: str) -> dict[str, Any] | None:
         return self._one("SELECT * FROM ledger WHERE ledger_id = ?", (ledger_id,))
 
-    def ledger_page(self, merchant_id: str, business_date: str, page: int, entry_type: str | None, currency: str | None) -> dict[str, Any]:
+    def ledger_page(self, merchant_id: str, business_date: str, cursor: str | None, currency: str | None) -> dict[str, Any]:
         sql = "SELECT * FROM ledger WHERE merchant_id = ? AND business_date = ?"
         params: tuple[Any, ...] = (merchant_id, business_date)
-        if entry_type:
-            sql, params = sql + " AND entry_type = ?", (*params, entry_type)
         if currency:
             sql, params = sql + " AND currency = ?", (*params, currency)
-        return self._page(sql + " ORDER BY posted_at, ledger_id", params, page)
+        return self._page(sql + " ORDER BY posted_at, ledger_id", params, cursor, ledger_scope(merchant_id, business_date, currency))
 
     def ledger_for_day(self, merchant_id: str, business_date: str, currency: str) -> list[dict[str, Any]]:
         return self._rows(
@@ -142,11 +177,12 @@ class ReadOnlyStore:
             (merchant_id, date_from, date_to),
         )
 
-    def batch_lines_page(self, batch_id: str, page: int) -> dict[str, Any]:
+    def batch_lines_page(self, batch_id: str, cursor: str | None) -> dict[str, Any]:
         return self._page(
             "SELECT line_no, ledger_id, amount_minor FROM settlement_lines WHERE batch_id = ? ORDER BY line_no",
             (batch_id,),
-            page,
+            cursor,
+            lines_scope(batch_id),
         )
 
     def batch_lines(self, batch_id: str) -> list[dict[str, Any]]:
@@ -165,11 +201,12 @@ class ReadOnlyStore:
     def bank_line(self, bank_line_id: str) -> dict[str, Any] | None:
         return self._one("SELECT * FROM bank_lines WHERE bank_line_id = ?", (bank_line_id,))
 
-    def bank_page(self, merchant_id: str, date_from: str, date_to: str, page: int) -> dict[str, Any]:
+    def bank_page(self, merchant_id: str, date_from: str, date_to: str, cursor: str | None) -> dict[str, Any]:
         return self._page(
             "SELECT * FROM bank_lines WHERE merchant_id = ? AND value_date BETWEEN ? AND ? ORDER BY value_date, bank_line_id",
             (merchant_id, date_from, date_to),
-            page,
+            cursor,
+            bank_scope(merchant_id, date_from, date_to),
         )
 
     def bank_lines(self, merchant_id: str, date_from: str, date_to: str) -> list[dict[str, Any]]:

@@ -12,8 +12,9 @@ person; nothing you submit posts to a ledger.
 - Ledger: what the merchant sold (captures, refunds, reversals), by business date.
 - Settlement batches: what was cleared for a batch date, with gross, fee and net, and \
 one line per settled ledger entry.
-- Bank lines: what reached the merchant's account, by value date (deposits and \
-chargeback debits).
+- Bank lines: what reached the merchant's account, by value date. Acquirer lines are \
+deposits and chargeback debits; lines of any other type are unrelated account activity \
+and never part of a case.
 
 ## How the variance was computed
 `observed_variance_minor = actual_minor - expected_minor`, in the case currency.
@@ -21,7 +22,8 @@ chargeback debits).
 actual is the net of the settlement batch for that date.
 - `settlement_vs_bank`: expected is the net of the settlement batch for the business \
 date (converted at the published FX rate when the funding currency differs); actual is \
-the sum of bank lines in the case currency whose value date is the business date plus \
+the sum of acquirer bank lines (deposits and chargeback debits) in the case currency \
+whose value date is the business date plus \
 the merchant's funding lag.
 A merchant can trade in several currencies. Only records in the currency of the case count.
 
@@ -29,7 +31,7 @@ A merchant can trade in several currencies. Only records in the currency of the 
 Report the records that explain the variance in `matched`, and the part explained by a \
 computed amount in `adjustment_minor` (0 when records explain everything).
 - fee_netting: fees were deducted in settlement. Valid only if the batch fee equals the \
-fee schedule formula exactly. matched.settlement = the batch; adjustment_minor = minus the fee.
+fee schedule formula exactly, computed over every settled line. matched.settlement = the batch; adjustment_minor = minus the fee.
 - timing_cutoff: captures posted after the merchant's cut-off settled in a later batch \
 (up to two days later). matched.ledger = the late captures; matched.settlement = the \
 later batch that contains them.
@@ -54,7 +56,8 @@ Two categories can combine in one case; then list both and all their records.
 exactly. If they do not, the case is unexplained: escalate. Never force a match.
 - All amounts are integers in minor units. Use `calculate` for every sum, fee or \
 conversion; do not do arithmetic in prose.
-- Lookups are paged. Read every page you need before concluding.
+- Lookups return one page at a time. A page's `next_cursor` is the only way to reach \
+the next page; when it is null you have everything. Read every page you need before concluding.
 - Cite the tool results you relied on in `evidence`, and set `confidence` honestly.
 - Submit once. A reply without `submit_resolution` counts as no resolution.
 """

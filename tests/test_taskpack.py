@@ -16,6 +16,7 @@ from recon_taskpack.store import ReadOnlyStore
 from recon_taskpack.tools import build_tools
 from recon_taskpack.verifier.core import LabelStore, run_invariants, verify_case
 from recon_taskpack.verifier.service import handle
+from tests.conftest import TEST_GENERATOR
 from tests.helpers import VALID_SUBMISSION
 
 
@@ -43,12 +44,12 @@ def test_dataset_has_fixed_splits_and_is_reproducible(store, tmp_path):
     assert manifest["split_sizes"] == {"dev": 60, "validation": 40, "test_id": 100, "test_ood": 60}
     for split, digest in manifest["split_hashes"].items():
         assert split_hash([c["case_id"] for c in store.cases(split)]) == digest
-    again = generate_dataset(tmp_path / "d", tmp_path / "l")
+    again = generate_dataset(tmp_path / "d", tmp_path / "l", TEST_GENERATOR)
     assert again["dataset_hash"] == manifest["dataset_hash"]
     other = build_world(GeneratorConfig(seed=7, split_sizes={"dev": 10}))
     assert len(other.rows["cases"]) == 10
     with pytest.raises(FileExistsError):
-        generate_dataset(tmp_path / "d", tmp_path / "l")
+        generate_dataset(tmp_path / "d", tmp_path / "l", TEST_GENERATOR)
 
 
 def test_splits_use_disjoint_merchants_and_about_ten_percent_escalate(store, labels):
@@ -101,25 +102,33 @@ def test_public_store_holds_no_labels_and_is_read_only(dataset: Path, store):
     assert (dataset / "verifier" / "labels.sqlite").stat().st_mode & 0o077 == 0
 
 
-def test_tools_are_paged_capped_and_validate_input(store):
+def test_tools_page_sequentially_by_cursor_and_validate_input(store):
     sink = SubmissionSink()
     tools = {tool.name: tool for tool in build_tools(store, sink)}
     assert len(tools) == 10
     assert "submit_resolution" in tools
     case = next(c for c in store.cases("test_ood") if c["comparison"] == "ledger_vs_settlement")
-    first = json.loads(tools["list_ledger_entries"].invoke({"merchant_id": case["merchant_id"], "business_date": case["business_date"]}))
-    assert len(first["items"]) <= 10
-    assert first["total_pages"] >= 1
-    last = json.loads(
-        tools["list_ledger_entries"].invoke(
-            {
-                "merchant_id": case["merchant_id"],
-                "business_date": case["business_date"],
-                "page": 999 if first["total_pages"] > 500 else first["total_pages"],
-            }
-        )
-    )
-    assert last["page"] == first["total_pages"]
+    query = {"merchant_id": case["merchant_id"], "business_date": case["business_date"]}
+    page = json.loads(tools["list_ledger_entries"].invoke(query))
+    seen, pages = list(page["items"]), 1
+    assert len(page["items"]) == store.page_size
+    assert "page" not in page, "there is no page number to jump to"
+    assert "total_pages" not in page
+    while page["next_cursor"]:
+        page = json.loads(tools["list_ledger_entries"].invoke({**query, "cursor": page["next_cursor"]}))
+        seen += page["items"]
+        pages += 1
+    assert len(seen) == page["total_items"] == len({e["ledger_id"] for e in seen})
+    assert pages > 3
+    wrong_query = json.loads(tools["list_ledger_entries"].invoke({**query, "currency": "ZZZ", "cursor": "cur_0123456789abcdef"}))
+    assert "not valid" in wrong_query["error"], "a cursor only works for the query that issued it"
+    with pytest.raises(Exception, match="cursor"):
+        tools["list_ledger_entries"].invoke({**query, "cursor": "2"})
+    assert "entry_type" not in tools["list_ledger_entries"].args
+    batch_id = store.batches(case["merchant_id"], case["business_date"], case["business_date"])[0]["batch_id"]
+    lines = json.loads(tools["get_settlement_batch"].invoke({"batch_id": batch_id}))
+    assert lines["batch"]["batch_id"] == batch_id
+    assert lines["lines"]["next_cursor"]
     assert "error" in json.loads(tools["get_merchant_profile"].invoke({"merchant_id": "MER-9999"}))
     assert "error" in json.loads(
         tools["list_bank_lines"].invoke({"merchant_id": case["merchant_id"], "date_from": "2026-01-01", "date_to": "2026-12-31"})
@@ -127,8 +136,27 @@ def test_tools_are_paged_capped_and_validate_input(store):
     assert json.loads(tools["calculate"].invoke({"expression": "round(125000 * 175 / 10000) + 10 * 23"}))["result"] == "2418"
     with pytest.raises(Exception, match="merchant_id"):
         tools["get_merchant_profile"].invoke({"merchant_id": "x'; DROP TABLE cases;--"})
-    for tool in tools.values():
-        assert len(str(tool.invoke({"merchant_id": case["merchant_id"]}) if tool.name == "get_merchant_profile" else "")) <= 6000
+
+
+def test_default_dataset_is_harder_and_still_has_one_answer_per_case(tmp_path: Path):
+    """The production generator settings: long sequential lookups, bank-account noise, same guarantees."""
+    generate_dataset(tmp_path / "data", tmp_path / "verifier")
+    hard = ReadOnlyStore(tmp_path / "data" / "recon.sqlite")
+    hard_labels = LabelStore(tmp_path / "verifier" / "labels.sqlite")
+    assert hard.page_size == 5
+    lookups = []
+    for split in hard.splits():
+        for case in hard.cases(split):
+            solution = solve(hard, case)
+            lookups.append(len(solution.lookups))
+            verdict = verify_case(hard, hard_labels, case["case_id"], _solved(hard, case), "submitted")
+            assert verdict.passed, (case["case_id"], verdict.reason, verdict.detail)
+    assert sorted(lookups)[len(lookups) // 2] > 12, "most cases need more lookups than the seed's turn limit"
+    connection = sqlite3.connect(tmp_path / "data" / "recon.sqlite")
+    types = dict(connection.execute("SELECT line_type, COUNT(*) FROM bank_lines GROUP BY line_type"))
+    assert types["other_credit"] + types["other_debit"] > types["deposit"], "unrelated account activity outnumbers deposits"
+    for (cell,) in connection.execute("SELECT reference FROM bank_lines"):
+        assert not re.search(r"\d{13,19}", re.sub(r"[ -]", "", cell))
 
 
 def test_submit_tool_enforces_schema_evidence_and_single_submission(store):

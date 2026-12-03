@@ -7,7 +7,7 @@ can recover; nothing here can write to the data store.
 
 import json
 from datetime import date
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any
 
 from langchain_core.tools import BaseTool, StructuredTool
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError
@@ -15,7 +15,7 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, Validation
 from harness_core.taskpack import SubmissionSink
 from recon_taskpack.calculator import CalculationError, calculate
 from recon_taskpack.models import Resolution
-from recon_taskpack.store import ReadOnlyStore
+from recon_taskpack.store import InvalidCursor, ReadOnlyStore
 
 SUBMIT_TOOL = "submit_resolution"
 MAX_OUTPUT_CHARS = 6_000
@@ -24,6 +24,7 @@ MAX_DATE_RANGE_DAYS = 14
 Id = Annotated[str, StringConstraints(min_length=3, max_length=24, pattern=r"^[A-Z]+-[0-9A-Z]+$")]
 IsoDate = Annotated[str, StringConstraints(pattern=r"^\d{4}-\d{2}-\d{2}$")]
 Code = Annotated[str, StringConstraints(pattern=r"^[A-Z]{3}$")]
+Cursor = Annotated[str, StringConstraints(pattern=r"^cur_[0-9a-f]{16}$")]
 
 
 class _Args(BaseModel):
@@ -37,8 +38,7 @@ class MerchantArgs(_Args):
 class LedgerListArgs(_Args):
     merchant_id: Id
     business_date: IsoDate
-    page: int = Field(default=1, ge=1, le=500)
-    entry_type: Literal["capture", "refund", "reversal"] | None = None
+    cursor: Cursor | None = Field(default=None, description="next_cursor from the previous page; omit for the first page.")
     currency: Code | None = None
 
 
@@ -54,14 +54,14 @@ class BatchListArgs(_Args):
 
 class BatchGetArgs(_Args):
     batch_id: Id
-    page: int = Field(default=1, ge=1, le=500)
+    cursor: Cursor | None = Field(default=None, description="next_cursor from the previous page; omit for the first page.")
 
 
 class BankListArgs(_Args):
     merchant_id: Id
     date_from: IsoDate
     date_to: IsoDate
-    page: int = Field(default=1, ge=1, le=500)
+    cursor: Cursor | None = Field(default=None, description="next_cursor from the previous page; omit for the first page.")
 
 
 class FeeArgs(_Args):
@@ -75,7 +75,7 @@ class FxArgs(_Args):
 
 
 class CalcArgs(_Args):
-    expression: str = Field(min_length=1, max_length=2_000, description="Arithmetic, e.g. round(125000 * 175 / 10000) + 10 * 23")
+    expression: str = Field(min_length=1, max_length=8_000, description="Arithmetic, e.g. round(125000 * 175 / 10000) + 10 * 23")
 
 
 # The submit tool advertises the Resolution schema but validates inside the tool, so the
@@ -86,7 +86,7 @@ SUBMIT_SCHEMA: dict[str, Any] = Resolution.model_json_schema()
 def _dump(payload: dict[str, Any]) -> str:
     text = json.dumps(payload, separators=(",", ":"), sort_keys=False)
     if len(text) > MAX_OUTPUT_CHARS:
-        return json.dumps({"error": "result too large; request a narrower range or a later page"})
+        return json.dumps({"error": "result too large; request a narrower range"})
     return text
 
 
@@ -111,10 +111,11 @@ def build_tools(store: ReadOnlyStore, sink: SubmissionSink) -> list[BaseTool]:
         row = store.merchant(merchant_id)
         return _dump(row) if row else _error(f"merchant {merchant_id} not found")
 
-    def list_ledger_entries(
-        merchant_id: str, business_date: str, page: int = 1, entry_type: str | None = None, currency: str | None = None
-    ) -> str:
-        return _dump(store.ledger_page(merchant_id, business_date, page, entry_type, currency))
+    def list_ledger_entries(merchant_id: str, business_date: str, cursor: str | None = None, currency: str | None = None) -> str:
+        try:
+            return _dump(store.ledger_page(merchant_id, business_date, cursor, currency))
+        except InvalidCursor as exc:
+            return _error(str(exc))
 
     def get_ledger_entry(ledger_id: str) -> str:
         row = store.ledger_entry(ledger_id)
@@ -128,22 +129,28 @@ def build_tools(store: ReadOnlyStore, sink: SubmissionSink) -> list[BaseTool]:
             return _error(problem)
         return _dump({"items": store.batches(merchant_id, date_from, date_to)})
 
-    def get_settlement_batch(batch_id: str, page: int = 1) -> str:
+    def get_settlement_batch(batch_id: str, cursor: str | None = None) -> str:
         batch = store.batch(batch_id)
         if not batch:
             return _error(f"settlement batch {batch_id} not found")
-        return _dump({"batch": batch, "lines": store.batch_lines_page(batch_id, page)})
+        try:
+            return _dump({"batch": batch, "lines": store.batch_lines_page(batch_id, cursor)})
+        except InvalidCursor as exc:
+            return _error(str(exc))
 
-    def list_bank_lines(merchant_id: str, date_from: str, date_to: str, page: int = 1) -> str:
+    def list_bank_lines(merchant_id: str, date_from: str, date_to: str, cursor: str | None = None) -> str:
         if problem := _range_error(date_from, date_to):
             return _error(problem)
-        return _dump(store.bank_page(merchant_id, date_from, date_to, page))
+        try:
+            return _dump(store.bank_page(merchant_id, date_from, date_to, cursor))
+        except InvalidCursor as exc:
+            return _error(str(exc))
 
     def get_fee_schedule(fee_plan_id: str) -> str:
         row = store.fee_plan(fee_plan_id)
         if not row:
             return _error(f"fee plan {fee_plan_id} not found")
-        row["formula"] = "fee = round(batch gross_minor * percent_bps / 10000) + fixed_fee_minor * batch line_count"
+        row["formula"] = "batch fee = sum over every settled line of (round(line amount_minor * percent_bps / 10000) + fixed_fee_minor)"
         return _dump(row)
 
     def get_fx_rate(rate_date: str, base_currency: str, quote_currency: str) -> str:
@@ -183,15 +190,15 @@ def build_tools(store: ReadOnlyStore, sink: SubmissionSink) -> list[BaseTool]:
              "Merchant profile: currencies, fee plan, whether fees are netted in settlement, cut-off time, funding lag.",
              MerchantArgs),
         tool(list_ledger_entries, "list_ledger_entries",
-             "Paged ledger entries (captures, refunds, reversals) for a merchant and business date.", LedgerListArgs),
+             "Ledger entries (captures, refunds, reversals) for a merchant and business date, one page at a time. Follow next_cursor until it is null.", LedgerListArgs),
         tool(get_ledger_entry, "get_ledger_entry",
              "One ledger entry by ID, including the settlement batch(es) it was settled in, if any.", LedgerGetArgs),
         tool(list_settlement_batches, "list_settlement_batches",
              "Settlement batch summaries (gross, fee, net, line count) for a merchant and date range.", BatchListArgs),
         tool(get_settlement_batch, "get_settlement_batch",
-             "One settlement batch with its paged lines (ledger ID and settled amount).", BatchGetArgs),
+             "One settlement batch with its lines (ledger ID and settled amount), one page at a time. Follow next_cursor until it is null.", BatchGetArgs),
         tool(list_bank_lines, "list_bank_lines",
-             "Paged bank statement lines (deposits, chargeback debits) for a merchant and value-date range.",
+             "Bank statement lines for a merchant and value-date range, one page at a time. Follow next_cursor until it is null.",
              BankListArgs),
         tool(get_fee_schedule, "get_fee_schedule", "Fee schedule and fee formula for a fee plan.", FeeArgs),
         tool(get_fx_rate, "get_fx_rate",

@@ -13,7 +13,7 @@
   in one currency. An FX case arises when that merchant is funded in another
   currency. Multi-currency merchants (several trading currencies) appear only in OOD.
 - **OOD** = multi-currency merchants, compound cases (two types), high-volume days.
-- **Fee model**: `round_half_up(gross * bps / 10000) + fixed * line_count` per batch.
+- **Fee model** (as first built; per-line since ADR-0015): `round_half_up(gross * bps / 10000) + fixed * line_count` per batch.
   Fee netting is valid only if the batch fee equals that formula exactly.
 - **Escalate decoys** look explainable and are not: a fee that differs from the
   schedule, a late capture that never settles, a chargeback whose amount differs from
@@ -26,9 +26,7 @@
   (for example two deposit subsets with the same sum) are regenerated.
 
 ## Consequences
-- Difficulty knobs (`captures_per_day`, page size, decoy share) exist for phase-1
-  calibration. The seed has **not** been calibrated to the 20-40% dev target: that
-  needs a paid baseline run. A three-case live check passed 3 of 3, which suggests
-  the generator may be too easy as it stands.
+- Difficulty was calibrated later against live runs; see ADR-0015, which supersedes
+  the volumes and fee formula described here.
 - Record layouts and fee rules are generic acquiring patterns, to be reviewed by a
   reconciliation SME (open question in the requirement).

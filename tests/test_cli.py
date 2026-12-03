@@ -19,6 +19,7 @@ def cli_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setenv("RECON_EVOLUTION__DIAGNOSER", "heuristic")
     monkeypatch.setenv("RECON_EVOLUTION__MAX_ROUNDS", "1")
     monkeypatch.setenv("RECON_RUNNER__N_SEEDS", "1")
+    monkeypatch.setenv("RECON_TASKPACK__PAGE_SIZE", "50")  # short lookups keep the simulated loop fast
     return tmp_path
 
 

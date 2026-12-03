@@ -6,7 +6,7 @@ var_dir = "var"
 
 [taskpack]
 factory = "recon_taskpack.pack:ReconTaskPack"
-page_size = 10
+page_size = 5
 
 [models]
 provider = "anthropic"            # "anthropic" or "simulated" (offline test double)
@@ -47,7 +47,7 @@ scheduler = "bandit"              # "bandit" or "largest"
 best_of_n_max = 5
 
 [gate]
-max_mean_tokens_per_case = 80000
+max_mean_tokens_per_case = 300000   # recalibrate against the measured seed baseline
 min_improvement = 0.0
 
 [telemetry]

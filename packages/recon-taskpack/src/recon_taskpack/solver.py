@@ -12,7 +12,7 @@ from typing import Any
 
 from recon_taskpack import rules
 from recon_taskpack.models import Category, Comparison
-from recon_taskpack.store import ReadOnlyStore
+from recon_taskpack.store import ACQUIRER_LINE_TYPES, ReadOnlyStore, bank_scope, ledger_scope, lines_scope
 
 
 @dataclass
@@ -43,8 +43,8 @@ class Solution:
         return self
 
 
-def _pages(total: int, page_size: int) -> int:
-    return max(1, -(-total // page_size))
+def _paged(args: dict[str, Any], cursor: str | None) -> dict[str, Any]:
+    return {**args, "cursor": cursor} if cursor else args
 
 
 def solve(store: ReadOnlyStore, case: dict[str, Any]) -> Solution:
@@ -71,12 +71,12 @@ def _solve_ledger(store, solution: Solution, merchant, batches, day: str, curren
         return solution.escalate("no single settlement batch for the business date")
     batch = todays[0]
     entries = store.ledger_for_day(merchant["merchant_id"], day, currency)
-    all_entries = store.ledger_page(merchant["merchant_id"], day, 1, None, None)["total_items"]
-    for page in range(1, _pages(all_entries, store.page_size) + 1):
-        look.append(("list_ledger_entries", {"merchant_id": merchant["merchant_id"], "business_date": day, "page": page}))
+    all_entries = store.ledger_page(merchant["merchant_id"], day, None, None)["total_items"]
+    for cursor in store.cursors(ledger_scope(merchant["merchant_id"], day, None), all_entries):
+        look.append(("list_ledger_entries", _paged({"merchant_id": merchant["merchant_id"], "business_date": day}, cursor)))
     lines = store.batch_lines(batch["batch_id"])
-    for page in range(1, _pages(len(lines), store.page_size) + 1):
-        look.append(("get_settlement_batch", {"batch_id": batch["batch_id"], "page": page}))
+    for cursor in store.cursors(lines_scope(batch["batch_id"]), len(lines)):
+        look.append(("get_settlement_batch", _paged({"batch_id": batch["batch_id"]}, cursor)))
     settled = {line["ledger_id"]: line["amount_minor"] for line in lines}
     remaining = variance
 
@@ -124,15 +124,10 @@ def _solve_ledger(store, solution: Solution, merchant, batches, day: str, curren
         plan = store.fee_plan(merchant["fee_plan_id"])
         look.append(("get_fee_schedule", {"fee_plan_id": merchant["fee_plan_id"]}))
         assert plan is not None
-        look.append(
-            (
-                "calculate",
-                {
-                    "expression": f"round({batch['gross_minor']} * {plan['percent_bps']} / 10000) + {plan['fixed_fee_minor']} * {batch['line_count']}"
-                },
-            )
-        )
-        fee = rules.schedule_fee(batch["gross_minor"], batch["line_count"], plan["percent_bps"], plan["fixed_fee_minor"])
+        amounts = [line["amount_minor"] for line in lines]
+        terms = ", ".join(f"round({amount} * {plan['percent_bps']} / 10000)" for amount in amounts)
+        look.append(("calculate", {"expression": f"sum({terms}) + {plan['fixed_fee_minor']} * {len(amounts)}"}))
+        fee = rules.schedule_fee(amounts, plan["percent_bps"], plan["fixed_fee_minor"])
         if batch["fee_minor"] != fee:
             return solution.escalate("batch fee does not match the fee schedule")
         if fee:
@@ -158,10 +153,14 @@ def _solve_bank(store, solution: Solution, merchant, batches, day: str, currency
         return solution.escalate("no single settlement batch for the business date")
     batch = todays[0]
     date_from, date_to = rules.add_days(value_date, -2), rules.add_days(value_date, 3)
-    lines = [line for line in store.bank_lines(merchant_id, date_from, date_to) if line["currency"] == currency]
-    total_lines = store.bank_page(merchant_id, date_from, date_to, 1)["total_items"]
-    for page in range(1, _pages(total_lines, store.page_size) + 1):
-        look.append(("list_bank_lines", {"merchant_id": merchant_id, "date_from": date_from, "date_to": date_to, "page": page}))
+    lines = [
+        line
+        for line in store.bank_lines(merchant_id, date_from, date_to)
+        if line["currency"] == currency and line["line_type"] in ACQUIRER_LINE_TYPES
+    ]
+    total_lines = store.bank_page(merchant_id, date_from, date_to, None)["total_items"]
+    for cursor in store.cursors(bank_scope(merchant_id, date_from, date_to), total_lines):
+        look.append(("list_bank_lines", _paged({"merchant_id": merchant_id, "date_from": date_from, "date_to": date_to}, cursor)))
     on_value_date = [line for line in lines if line["value_date"] == value_date]
     deposits = [line for line in on_value_date if line["line_type"] == "deposit"]
 

@@ -33,6 +33,13 @@ class RolloutIncomplete(RuntimeError):
     """Some cases could not be run after retries. Completed cases are cached; rerun to finish."""
 
 
+class EpisodeAborted(RuntimeError):
+    """An episode ended before the model was ever called (for example during shutdown).
+
+    That says nothing about the agent or the harness, so it is never scored or stored.
+    """
+
+
 @dataclass(frozen=True)
 class RolloutRequest:
     run_id: str
@@ -114,7 +121,7 @@ class RolloutRunner:
                 except ConfigError:
                     raise
                 except Exception as exc:
-                    if not is_infra_error(exc):
+                    if not is_infra_error(exc) and not isinstance(exc, EpisodeAborted):
                         raise
                     log.warning("case %s seed %s failed after retries: %s", case.case_id, seed, type(exc).__name__)
                     with lock:
@@ -178,6 +185,8 @@ class RolloutRunner:
                 delay = min(runner_cfg.backoff_max_s, runner_cfg.backoff_base_s * 2**retries)
                 time.sleep(delay * random.uniform(0.5, 1.0))  # noqa: S311 - jitter, not security
                 retries += 1
+        if episode.turns == 0 and episode.stop_reason == "ended" and not episode.events:
+            raise EpisodeAborted(f"{case.case_id}: the episode ended before any model call")
         verdict = self._verifier.verify(case.case_id, episode.submission, episode.stop_reason)
         return self._traces.record(
             RolloutRecord(

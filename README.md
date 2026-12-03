@@ -13,9 +13,9 @@ recorded in [docs/decisions](docs/decisions/README.md).
 | | |
 | --- | --- |
 | Built | All 17 features, every Must requirement, and Shoulds FR-17, FR-26, FR-32 |
-| Verified offline | 109 tests, 89% branch coverage, ruff and pyright clean, full loop and experiment report on simulated models |
-| Verified live | Three dev cases on `claude-sonnet-5-5` with the seed harness: 3 of 3 exact, about 24k tokens per case |
-| Not yet done | Full paid experiment, seed calibration (phase-1 gate), live diagnoser/proposer run, FR-24 merge step. See [ADR-0014](docs/decisions/0014-scope-and-deferred-work.md) |
+| Verified offline | 116 tests, 90% branch coverage, ruff and pyright clean, full loop and experiment report on simulated models |
+| Verified live | Seed harness on dev with `claude-sonnet-5-5`: 21 of 60 (35%), inside the 20-40% calibration target; all failures are the seed's turn limit ([ADR-0015](docs/decisions/0015-difficulty-calibration.md)) |
+| Not yet done | Evolution run and full paid experiment, three-seed baseline, live diagnoser/proposer run, FR-24 merge step. See [ADR-0014](docs/decisions/0014-scope-and-deferred-work.md) |
 
 ## Quick start
 
@@ -52,6 +52,7 @@ uv run recon run --split dev --case CASE-0001 --seeds 1
 | `recon evolve start` | Run diagnose -> propose -> validate; pauses for approval |
 | `recon evolve approve\|reject RUN --approver NAME` | Record the human decision and continue |
 | `recon evolve resume\|status RUN` | Continue after a crash; inspect a run |
+| `recon evolve close RUN` | End a run at its current round; a pending decision is still applied |
 | `recon experiment --approver NAME` | Whole protocol and comparison report in one command |
 | `recon registry list\|export\|diff A B\|rollback V` | Inspect versions, export lineage, roll back |
 | `recon verify-chain` | Recompute the trace-store and registry hash chains |

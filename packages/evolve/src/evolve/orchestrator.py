@@ -25,6 +25,7 @@ from langgraph.types import Command, interrupt
 from controlplane.gate import GatePolicy, changed_executable_lines, evaluate_gate
 from controlplane.metrics import SplitStats, compute_stats
 from controlplane.registry import RegistryError
+from controlplane.traces import RolloutRecord
 from evolve.diagnoser import Cluster, diagnose
 from evolve.patch_checks import diff_budget
 from evolve.proposer import propose
@@ -53,6 +54,7 @@ class EvolveSchema(TypedDict, total=False):
     promoted: list[str]
     stop_reason: str | None
     auto_approver: str | None
+    limits: dict[str, int]
 
 
 # Nodes receive the state as a plain mapping; EvolveSchema is the checkpointed shape.
@@ -98,14 +100,22 @@ class EvolutionOrchestrator:
         services.settings.checkpoints_db.parent.mkdir(parents=True, exist_ok=True)
         self._connection = sqlite3.connect(services.settings.checkpoints_db, check_same_thread=False)
         self._graph = self._build().compile(checkpointer=SqliteSaver(self._connection))
+        self._limits = self._configured_limits()
 
     def close(self) -> None:
         self._connection.close()
 
     # ---- helpers ------------------------------------------------------------------
 
+    def _configured_limits(self) -> dict[str, int]:
+        return {
+            "max_rounds": self._settings.evolution.max_rounds,
+            "n_seeds": self._settings.runner.n_seeds,
+            "search_token_budget": self._settings.evolution.search_token_budget,
+        }
+
     def _seeds(self) -> tuple[int, ...]:
-        return tuple(range(self._settings.runner.n_seeds))
+        return tuple(range(self._limits["n_seeds"]))
 
     def _log(self, state: EvolveState, stage: str, **payload: Any) -> None:
         self.s.registry.log_run_event(state["run_id"], stage, {"round": state.get("round", 0), **payload})
@@ -117,11 +127,16 @@ class EvolutionOrchestrator:
 
     def _stats(self, version: str, split: str) -> SplitStats:
         records = self.s.traces.query(harness_version=version, split=split, model=self.s.models.name("task"))
-        latest = {(r.case_id, r.seed): r for r in records if r.seed in self._seeds() and not r.prompt_addendum}
+        latest = {(r.case_id, r.seed): r for r in self._current(records) if not r.prompt_addendum}
         return compute_stats(latest.values())
 
+    def _current(self, records: list[RolloutRecord]) -> list[RolloutRecord]:
+        """Rollouts for this run's seeds on the dataset in use; older datasets' rows are ignored."""
+        dataset = str(self.s.taskpack.dataset_manifest().get("dataset_hash", ""))
+        return [r for r in records if r.seed in self._seeds() and r.dataset_hash == dataset]
+
     def _budget_left(self, state: EvolveState) -> bool:
-        return state.get("search_tokens", 0) < self._settings.evolution.search_token_budget
+        return state.get("search_tokens", 0) < self._limits["search_token_budget"]
 
     # ---- nodes --------------------------------------------------------------------
 
@@ -145,7 +160,7 @@ class EvolutionOrchestrator:
     def _diagnose(self, state: EvolveState) -> dict[str, Any]:
         parent = state["parent"]
         model_name = self.s.models.name("task")
-        records = [r for r in self.s.traces.query(harness_version=parent, split=DEV_SPLIT, model=model_name) if r.seed in self._seeds()]
+        records = self._current(self.s.traces.query(harness_version=parent, split=DEV_SPLIT, model=model_name))
         latest = list({(r.case_id, r.seed): r for r in records}.values())
         case_ids = {r.case_id for r in latest}
         history = [r for r in self.s.traces.query(split=DEV_SPLIT, model=model_name) if r.case_id in case_ids and r.passed]
@@ -191,6 +206,7 @@ class EvolutionOrchestrator:
             handle=self.s.models.get("optimizer"),
             max_attempts=self._settings.evolution.proposer_attempts,
             max_model_calls=self._settings.evolution.proposer_max_model_calls,
+            prior_attempts=self._prior_attempts(parent.version_id),
         )
         spent = state.get("search_tokens", 0) + proposal.tokens
         base = {
@@ -210,6 +226,11 @@ class EvolutionOrchestrator:
         except (HarnessRejected, ValueError) as exc:
             self._log(state, "proposal_rejected", **base, issues=[str(exc)])
             return {"candidate": None, "search_tokens": spent, "bandit": self._bandit(state, cluster.signature, won=False)}
+        known = self.s.registry.get_version(child.version_id)
+        if known is not None and known.status != "candidate":
+            # The same patch was already decided (content-addressed IDs make this exact).
+            self._log(state, "proposal_rejected", **base, issues=[f"identical to {child.version_id}, which is already {known.status}"])
+            return {"candidate": None, "search_tokens": spent, "bandit": self._bandit(state, cluster.signature, won=False)}
         self.s.registry.register_version(
             child.version_id,
             parent_id=parent.version_id,
@@ -228,6 +249,21 @@ class EvolutionOrchestrator:
         }
         self._log(state, "proposed", **candidate, diff=proposal.report.diff)
         return {"candidate": candidate, "search_tokens": spent}
+
+    def _prior_attempts(self, parent_id: str, limit: int = 3) -> list[dict[str, Any]]:
+        """Earlier gate-rejected children of this parent, as aggregate gate results only.
+
+        The proposer learns which checks a patch failed and by how much. It never sees
+        validation trajectories or cases: validation exists to gate, not to tune against.
+        """
+        attempts = []
+        for view in self.s.registry.versions():
+            if view.parent_id != parent_id or view.status != "rejected" or not view.gate:
+                continue
+            failed = [c for c in view.gate.get("checks", []) if not c["passed"]]
+            if failed:
+                attempts.append({"module": view.module, "diff": view.diff[:6_000], "failed_gate_checks": failed})
+        return attempts[-limit:]
 
     def _bandit(self, state: EvolveState, signature: str, *, won: bool) -> dict[str, list[int]]:
         bandit = {key: list(value) for key, value in state.get("bandit", {}).items()}
@@ -324,11 +360,16 @@ class EvolutionOrchestrator:
     def _next_round(self, state: EvolveState) -> dict[str, Any]:
         round_index = state["round"] + 1
         update: dict[str, Any] = {"round": round_index, "candidate": None, "decision": None, "target": None}
-        if round_index >= self._settings.evolution.max_rounds:
+        if self._close_requested(state["run_id"]):
+            update["stop_reason"] = "closed"
+        elif round_index >= self._limits["max_rounds"]:
             update["stop_reason"] = "max_rounds"
         elif not self._budget_left(state):
             update["stop_reason"] = "search_budget_spent"
         return update
+
+    def _close_requested(self, run_id: str) -> bool:
+        return any(event["stage"] == "close_requested" for event in self.s.registry.run_events(run_id))
 
     def _finish(self, state: EvolveState) -> dict[str, Any]:
         self._log(
@@ -395,8 +436,13 @@ class EvolutionOrchestrator:
         initial: EvolveState = {
             "run_id": run_id, "round": 0, "parent": parent, "search_tokens": 0, "bandit": {}, "promoted": [],
             "stop_reason": None, "auto_approver": auto_approver, "candidate": None, "decision": None, "target": None,
+            "limits": self._configured_limits(),
         }  # fmt: skip
-        self.s.registry.log_run_event(run_id, "started", {"round": 0, "parent": parent, "metadata": run_metadata(self.s, parent)})
+        # Limits are fixed here, for the life of the run. Resuming under a different
+        # configuration cannot widen the rounds, seeds or search budget it was started with.
+        self._limits = dict(initial["limits"])
+        metadata = {**run_metadata(self.s, parent), "limits": self._limits}
+        self.s.registry.log_run_event(run_id, "started", {"round": 0, "parent": parent, "metadata": metadata})
         self._graph.invoke(initial, self._config(run_id))
         return self._outcome(run_id)
 
@@ -407,6 +453,12 @@ class EvolutionOrchestrator:
             raise RegistryError(f"unknown run {run_id}")
         if not snapshot.next:
             return self._outcome(run_id)
+        # Use the limits the run was started with. A run from before limits were saved has
+        # none, so it may only finish the round it is in: it must never pick up whatever
+        # the current configuration happens to allow.
+        saved = snapshot.values.get("limits")
+        legacy = {"max_rounds": int(snapshot.values.get("round", 0)) + 1}
+        self._limits = {**self._configured_limits(), **(saved or legacy)}
         pending = next((i.value for task in snapshot.tasks for i in task.interrupts), None)
         if pending is not None:
             approval = self.s.registry.approval(run_id, pending["version"])
@@ -422,6 +474,17 @@ class EvolutionOrchestrator:
             raise RegistryError(f"run {run_id} is not waiting for approval")
         self.s.registry.decide_approval(run_id, outcome.pending["version"], decision, approver, comment)
         return self.resume(run_id)
+
+    def close_run(self, run_id: str, actor: str, reason: str = "") -> RunOutcome:
+        """Mark a run as closed: it stops at the end of its current round and starts no new one.
+
+        A pending approval can still be decided; the decision is applied and the run ends.
+        """
+        if not self._graph.get_state(self._config(run_id)).values:
+            raise RegistryError(f"unknown run {run_id}")
+        if not self._close_requested(run_id):
+            self.s.registry.log_run_event(run_id, "close_requested", {"reason": reason}, actor)
+        return self._outcome(run_id)
 
     def status(self, run_id: str) -> RunOutcome:
         return self._outcome(run_id)

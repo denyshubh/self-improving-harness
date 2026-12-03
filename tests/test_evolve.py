@@ -1,5 +1,6 @@
 """Runner, diagnoser, patch checks, proposer scope (red team), orchestrator and experiment."""
 
+import dataclasses
 import json
 from pathlib import Path
 
@@ -20,7 +21,7 @@ from evolve.proposer import CONTRACT_DOC, Workspace, propose
 from evolve.runner import BudgetExhausted, RolloutIncomplete, RolloutRequest
 from evolve.services import bootstrap, lockfile_hash, open_services, run_metadata
 from harness_core.store import SEED_DIR, load_directory
-from tests.conftest import make_settings
+from tests.conftest import TEST_GENERATOR, make_settings
 from tests.helpers import ScriptedModel, call
 from tests.test_controlplane import rollout
 
@@ -143,6 +144,27 @@ def test_runner_retries_infra_errors_without_scoring_them(settings, monkeypatch:
         _patched_models(services, monkeypatch, ScriptedModel(script=[auth]))
         with pytest.raises(ConfigError, match="credentials"):
             services.runner.run(request)
+
+
+def test_an_episode_that_never_reached_the_model_is_not_scored(settings, monkeypatch: pytest.MonkeyPatch):
+    """A run killed mid-batch must not leave phantom failures in the trace store."""
+    from evolve import runner as runner_module
+    from harness_core.runtime import EpisodeResult
+
+    def aborted(**kwargs):
+        return EpisodeResult(
+            case_id=kwargs["case"].case_id, harness_version=kwargs["harness"].version_id, submission=None,
+            stop_reason="ended", turns=0, input_tokens=0, output_tokens=0, latency_s=0.03,
+        )  # fmt: skip
+
+    monkeypatch.setattr(runner_module, "run_episode", aborted)
+    with open_services(settings) as services:
+        version = services.registry.default_version()
+        case_id = services.taskpack.cases("dev")[0].case_id
+        before = len(services.traces.query())
+        with pytest.raises(RolloutIncomplete):
+            services.runner.run(RolloutRequest("t", "test", version, "dev", (0,), case_ids=(case_id,), use_cache=False))
+        assert len(services.traces.query()) == before
 
 
 def test_runner_stops_cleanly_at_the_token_cap(settings):
@@ -275,6 +297,26 @@ def test_proposer_retries_with_check_feedback_and_counts_tokens(pack, seed_harne
         pack, seed_harness, ModelFactory(make_settings(Path("unused")), pack).get("optimizer").model, module="context"
     )
     assert not simulated_context.ok, "the offline optimizer has no canned repair for the context module"
+
+
+def test_proposer_is_told_about_earlier_gate_rejections(pack, seed_harness):
+    prior = [
+        {
+            "module": "control",
+            "diff": "-TURN_LIMIT = 12",
+            "failed_gate_checks": [{"name": "force_match_not_increased", "passed": False, "detail": "0.025 vs 0"}],
+        }
+    ]
+    model = ScriptedModel(script=[AIMessage(content="nothing")])
+    propose(
+        harness=seed_harness, cluster=_cluster(), evidence=[], budget=60, blocked_literals=frozenset(), blocked_patterns=(),
+        submit_tool_name="submit_resolution", handle=ModelHandle(model, "scripted"), max_attempts=1, max_model_calls=5, prior_attempts=prior,
+    )  # fmt: skip
+    brief = model.seen[0][-1].content
+    assert "force_match_not_increased" in brief
+    assert "Do not repeat them" in brief
+    _propose(pack, seed_harness, fresh := ScriptedModel(script=[AIMessage(content="nothing")]), attempts=1)
+    assert "Earlier patches" not in fresh.seen[0][-1].content
 
 
 def test_diagnoser_clusters_and_labels():
@@ -422,6 +464,88 @@ def test_evolution_loop_end_to_end_with_approval_resume_and_rollback(settings):
         assert promoted_harness.spec.budgets == services.harnesses.get(seed).spec.budgets
 
 
+def test_run_limits_are_fixed_at_start_and_survive_resume_under_other_settings(settings):
+    """Approving or resuming under a looser configuration must not extend a run."""
+    with open_services(make_settings(settings.var, evolution={"max_rounds": 1}, runner={"n_seeds": 1})) as services:
+        orchestrator = EvolutionOrchestrator(services)
+        outcome = orchestrator.start(run_id="run-limits")
+        orchestrator.close()
+        assert outcome.status == "awaiting_approval"
+        assert outcome.state["limits"] == {
+            "max_rounds": 1,
+            "n_seeds": 1,
+            "search_token_budget": services.settings.evolution.search_token_budget,
+        }
+        assert services.registry.run_events("run-limits")[0]["metadata"]["limits"]["max_rounds"] == 1
+        rollouts_before = len(services.traces.query())
+    with open_services(make_settings(settings.var, evolution={"max_rounds": 8}, runner={"n_seeds": 3})) as services:
+        orchestrator = EvolutionOrchestrator(services)
+        outcome = orchestrator.decide("run-limits", "approve", "test-approver")
+        orchestrator.close()
+        assert outcome.status == "finished"
+        assert outcome.state["stop_reason"] == "max_rounds"
+        assert outcome.state["round"] == 1
+        assert len(services.traces.query()) == rollouts_before, "no further rollouts after the one allowed round"
+
+
+def _strip_saved_limits(services, run_id: str) -> None:
+    """Rewrite a run's checkpoint so it looks like one created before limits were saved."""
+    orchestrator = EvolutionOrchestrator(services)
+    config = orchestrator._config(run_id)
+    snapshot = orchestrator._graph.get_state(config)
+    assert "limits" in snapshot.values
+    connection = orchestrator._connection
+    connection.execute("DELETE FROM writes WHERE channel = 'limits'")
+    rows = connection.execute("SELECT rowid, type, checkpoint FROM checkpoints WHERE thread_id = ?", (run_id,)).fetchall()
+    serde = orchestrator._graph.checkpointer.serde
+    for rowid, kind, blob in rows:
+        checkpoint = serde.loads_typed((kind, blob))
+        for key in ("channel_values", "channel_versions"):
+            checkpoint[key].pop("limits", None)
+        new_kind, new_blob = serde.dumps_typed(checkpoint)
+        connection.execute("UPDATE checkpoints SET type = ?, checkpoint = ? WHERE rowid = ?", (new_kind, new_blob, rowid))
+    connection.commit()
+    assert "limits" not in orchestrator._graph.get_state(config).values
+    orchestrator.close()
+
+
+def test_a_run_without_saved_limits_only_finishes_its_current_round(settings):
+    """Deciding a legacy run under a loose configuration must not start another round."""
+    with open_services(make_settings(settings.var, evolution={"max_rounds": 1}, runner={"n_seeds": 1})) as services:
+        orchestrator = EvolutionOrchestrator(services)
+        assert orchestrator.start(run_id="run-legacy").status == "awaiting_approval"
+        orchestrator.close()
+        _strip_saved_limits(services, "run-legacy")
+        rollouts_before = len(services.traces.query())
+    with open_services(make_settings(settings.var, evolution={"max_rounds": 8}, runner={"n_seeds": 3})) as services:
+        orchestrator = EvolutionOrchestrator(services)
+        outcome = orchestrator.decide("run-legacy", "reject", "test-approver")
+        orchestrator.close()
+        assert outcome.status == "finished"
+        assert outcome.state["stop_reason"] == "max_rounds"
+        assert len(services.traces.query()) == rollouts_before
+
+
+def test_a_closed_run_applies_a_pending_decision_and_starts_no_new_round(settings):
+    with open_services(make_settings(settings.var, evolution={"max_rounds": 8}, runner={"n_seeds": 1})) as services:
+        orchestrator = EvolutionOrchestrator(services)
+        outcome = orchestrator.start(run_id="run-closed")
+        assert outcome.status == "awaiting_approval"
+        candidate = outcome.pending["version"]
+        rollouts_before = len(services.traces.query())
+        assert orchestrator.close_run("run-closed", "test-operator", "enough").status == "awaiting_approval"
+        orchestrator.close_run("run-closed", "test-operator")
+        outcome = orchestrator.decide("run-closed", "approve", "test-approver")
+        orchestrator.close()
+        assert outcome.status == "finished"
+        assert outcome.state["stop_reason"] == "closed"
+        assert services.registry.default_version() == candidate, "the decision is still applied"
+        assert len(services.traces.query()) == rollouts_before
+        assert [e["stage"] for e in services.registry.run_events("run-closed")].count("close_requested") == 1
+        with pytest.raises(Exception, match="unknown run"):
+            EvolutionOrchestrator(services).close_run("run-nope", "test-operator")
+
+
 def test_gate_rejects_a_candidate_that_does_not_help(settings, monkeypatch: pytest.MonkeyPatch):
     """A patch whose changed lines never run in validation is rejected before any human sees it."""
     from evolve import simulation
@@ -441,14 +565,35 @@ def test_gate_rejects_a_candidate_that_does_not_help(settings, monkeypatch: pyte
         failed = {c["name"] for c in rejected[0].gate["checks"] if not c["passed"]}
         assert "changed_lines_executed" in failed
         assert services.registry.pending_approvals() == []
+        prior = EvolutionOrchestrator(services)._prior_attempts(rejected[0].parent_id)
+        assert [c["name"] for c in prior[0]["failed_gate_checks"]] == ["changed_lines_executed"]
+        assert set(prior[0]) == {"module", "diff", "failed_gate_checks"}, "aggregate gate results only"
+
+
+def test_a_patch_that_was_already_rejected_is_not_validated_again(settings, monkeypatch: pytest.MonkeyPatch):
+    """Re-proposing identical content must not spend rollouts or crash the run."""
+    from evolve import simulation
+
+    dead_code = SOURCES["verify.py"] + "\n\ndef _unused(x):\n    return x + 1\n"
+    monkeypatch.setattr(simulation, "_VERIFY_REPAIR", dead_code)
+    monkeypatch.setattr(simulation, "_LIMIT", simulation.re.compile(r"never-matches"))
+    with open_services(make_settings(settings.var, evolution={"max_rounds": 3})) as services:
+        orchestrator = EvolutionOrchestrator(services)
+        outcome = orchestrator.start(run_id="run-repeat")
+        orchestrator.close()
+        assert outcome.status == "finished"
+        events = services.registry.run_events("run-repeat")
+        assert [e["stage"] for e in events].count("gated") == 1, "validated once"
+        repeats = [e for e in events if e["stage"] == "proposal_rejected" and "already rejected" in " ".join(e["issues"])]
+        assert repeats
 
 
 def test_full_experiment_writes_one_comparison_report(tmp_path: Path):
-    from recon_taskpack.generator import GeneratorConfig, generate_dataset
+    from recon_taskpack.generator import generate_dataset
 
     var = tmp_path / "var"
     sizes = {"dev": 24, "validation": 16, "test_id": 24, "test_ood": 12}
-    generate_dataset(var / "data", var / "verifier", GeneratorConfig(seed=11, split_sizes=sizes))
+    generate_dataset(var / "data", var / "verifier", dataclasses.replace(TEST_GENERATOR, seed=11, split_sizes=sizes))
     small = make_settings(var, runner={"n_seeds": 1, "concurrency": 8}, evolution={"max_rounds": 2, "best_of_n_max": 2})
     bootstrap(small)
     with open_services(small) as services:

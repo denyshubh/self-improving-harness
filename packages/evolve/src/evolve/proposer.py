@@ -160,7 +160,16 @@ class Proposal:
     tokens: int
 
 
-def _brief(cluster: Cluster, evidence: list[dict[str, Any]], module: str, filename: str, budget: int) -> str:
+def _brief(
+    cluster: Cluster, evidence: list[dict[str, Any]], module: str, filename: str, budget: int, prior_attempts: list[dict[str, Any]]
+) -> str:
+    earlier = ""
+    if prior_attempts:
+        earlier = (
+            "\n\nEarlier patches to this harness were rejected by the promotion gate. Do not repeat them; "
+            "fix the diagnosed fault without causing the regression each one was rejected for:\n"
+            f"{json.dumps(prior_attempts, indent=1)}"
+        )
     return (
         f"target_module: {module}\n"
         f"target_file: {filename}\n"
@@ -169,6 +178,7 @@ def _brief(cluster: Cluster, evidence: list[dict[str, Any]], module: str, filena
         f"share_of_failures: {cluster.share:.2f} ({cluster.count} rollouts)\n"
         f"diagnosis: {cluster.rationale}\n\n"
         f"Example trajectories:\n{json.dumps(evidence, indent=1)}"
+        f"{earlier}"
     )
 
 
@@ -184,6 +194,7 @@ def propose(
     handle: ModelHandle,
     max_attempts: int,
     max_model_calls: int,
+    prior_attempts: list[dict[str, Any]] | None = None,
 ) -> Proposal:
     """Ask the optimizer model for a one-module patch; re-prompt with check failures up to ``max_attempts``."""
     module = cluster.suspect_module
@@ -197,7 +208,7 @@ def propose(
         system_prompt=PROPOSER_PROMPT,
         middleware=_limited(max_model_calls, handle),
     )
-    messages: list[Any] = [HumanMessage(content=_brief(cluster, evidence, module, filename, budget))]
+    messages: list[Any] = [HumanMessage(content=_brief(cluster, evidence, module, filename, budget, prior_attempts or []))]
     report = PatchReport(ok=False, issues=["the proposer made no edit"])
     summary = ""
     attempts = tokens = 0

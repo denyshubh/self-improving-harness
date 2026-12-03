@@ -23,7 +23,7 @@ class ReconTaskPack:
     submit_tool_name = SUBMIT_TOOL
     blocked_patterns = BLOCKED_PATTERNS
 
-    def __init__(self, data_dir: Path, labels_dir: Path, page_size: int = 10) -> None:
+    def __init__(self, data_dir: Path, labels_dir: Path, page_size: int = 5) -> None:
         self._data_path = Path(data_dir) / DATA_FILENAME
         # The pack only passes this path to the verifier process; it never opens the file.
         self._labels_path = Path(labels_dir) / LABELS_FILENAME

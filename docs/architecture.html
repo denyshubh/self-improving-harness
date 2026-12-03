@@ -1,0 +1,237 @@
+<title>Recon Agent Architecture</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Space+Grotesk:wght@500;600&family=JetBrains+Mono:wght@400;500&display=swap">
+<style>
+/* Layout: one reading column; the system diagram is the page's centre, everything else annotates it. */
+:root {
+  --bg: #f5f7f9; --panel: #ffffff; --fg: #17202a; --muted: #5d6b7a; --line: #d5dce4;
+  --cp: #0f766e; --loop: #946200; --rt: #3b4fc4; --write: #c2255c;
+  --display: "Space Grotesk", "Inter", system-ui, sans-serif;
+  --body: "Inter", system-ui, -apple-system, "Segoe UI", sans-serif;
+  --mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #11161c; --panel: #19212a; --fg: #e6ebf1; --muted: #97a4b3; --line: #2c3743;
+    --cp: #4fd1c5; --loop: #e3b341; --rt: #93a4ff; --write: #ff7aa8; color-scheme: dark;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #11161c; --panel: #19212a; --fg: #e6ebf1; --muted: #97a4b3; --line: #2c3743;
+  --cp: #4fd1c5; --loop: #e3b341; --rt: #93a4ff; --write: #ff7aa8; color-scheme: dark;
+}
+* { box-sizing: border-box; }
+body { background: var(--bg); color: var(--fg); font: 16px/1.6 var(--body); }
+.wrap { max-width: 1120px; margin: 0 auto; padding-block: 40px 72px;
+  padding-left: max(16px, env(safe-area-inset-left, 0px)); padding-right: max(16px, env(safe-area-inset-right, 0px));
+  display: flex; flex-direction: column; gap: 44px; }
+header { display: flex; flex-direction: column; gap: 10px; }
+h1 { font: 600 30px/1.2 var(--display); margin: 0; text-wrap: balance; }
+h2 { font: 600 20px/1.3 var(--display); margin: 0; text-wrap: balance; }
+p { margin: 0; max-width: 68ch; }
+.lede { color: var(--muted); }
+section { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
+figure { margin: 0; display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+.scroll { overflow-x: auto; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; }
+.scroll svg { display: block; min-width: 900px; width: 100%; height: auto; color: var(--fg); }
+figcaption { color: var(--muted); font-size: 14px; max-width: 78ch; }
+.key { display: flex; flex-wrap: wrap; gap: 8px 20px; font-size: 13px; color: var(--muted); }
+.key span::before { content: ""; display: inline-block; width: 12px; height: 12px; border-radius: 3px; margin-right: 6px;
+  vertical-align: -1px; border: 2px solid var(--c); }
+/* diagram */
+.z { fill: none; stroke-width: 1.5; stroke-dasharray: 5 4; }
+.z-cp { stroke: var(--cp); } .z-loop { stroke: var(--loop); } .z-rt { stroke: var(--rt); }
+.zl { font: 600 11px var(--body); letter-spacing: .08em; }
+.zl-cp { fill: var(--cp); } .zl-loop { fill: var(--loop); } .zl-rt { fill: var(--rt); }
+.b { fill: var(--bg); stroke: var(--line); stroke-width: 1.5; }
+.bw { fill: var(--bg); stroke: var(--write); stroke-width: 2; }
+.t { font: 600 13px var(--body); fill: var(--fg); }
+.s { font: 400 11px var(--body); fill: var(--muted); }
+.l { font: 500 11px var(--body); fill: var(--fg); }
+.w { font: 600 11px var(--body); fill: var(--write); }
+.a { fill: none; stroke: currentColor; stroke-width: 1.4; }
+.aw { fill: none; stroke: var(--write); stroke-width: 1.8; }
+.awh { fill: var(--write); }
+/* tables and steps */
+.tablewrap { overflow-x: auto; }
+table { border-collapse: collapse; width: 100%; font-size: 14px; font-variant-numeric: tabular-nums; }
+th, td { text-align: left; padding: 9px 12px; border-bottom: 1px solid var(--line); vertical-align: top; }
+th { font-size: 12px; letter-spacing: .05em; text-transform: uppercase; color: var(--muted); font-weight: 600; }
+td.num, th.num { text-align: right; }
+code { font: 13px var(--mono); }
+ol.steps { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 12px; counter-reset: step; }
+ol.steps li { counter-increment: step; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 14px 16px;
+  display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+ol.steps li::before { content: counter(step); font: 600 12px var(--mono); color: var(--muted); }
+ol.steps strong { font: 600 15px var(--display); }
+ol.steps span { font-size: 14px; color: var(--muted); }
+ol.steps code { display: block; overflow-x: auto; white-space: nowrap; padding: 6px 8px; background: var(--bg); border-radius: 5px; color: var(--fg); }
+.human { color: var(--write); font-weight: 600; }
+.note { font-size: 14px; color: var(--muted); }
+</style>
+
+<div class="wrap">
+<header>
+  <h1>Recon Agent architecture</h1>
+  <p class="lede">A Claude agent resolves settlement exceptions. A loop rewrites the agent's harness code, never its prompt or weights, and a change becomes the default only after a deterministic verifier shows it helps and a person approves it.</p>
+</header>
+
+<section>
+  <h2>How the system fits together</h2>
+  <figure>
+    <div class="scroll">
+    <svg viewBox="0 0 1100 760" role="img" aria-label="Three trust zones. The evolution loop runs cases in the runtime, the runtime sends submissions to the verifier in the control plane, failed rollouts feed diagnosis, the proposer writes one harness module file, the gate checks validation results, and a human approval promotes the new version in the registry.">
+      <defs>
+        <marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="currentColor"/></marker>
+        <marker id="aw" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path class="awh" d="M0 0 L10 5 L0 10 z"/></marker>
+      </defs>
+
+      <!-- control plane -->
+      <rect class="z z-cp" x="120" y="20" width="960" height="170" rx="10"/>
+      <text class="zl zl-cp" x="140" y="46">CONTROL PLANE · scores and records; nothing here is writable by the loop</text>
+      <rect class="b" x="150" y="80" width="190" height="64" rx="6"/>
+      <text class="t" x="245" y="107" text-anchor="middle">Verifier process</text>
+      <text class="s" x="245" y="126" text-anchor="middle">private labels, no model</text>
+      <rect class="b" x="380" y="80" width="190" height="64" rx="6"/>
+      <text class="t" x="475" y="107" text-anchor="middle">Trace store</text>
+      <text class="s" x="475" y="126" text-anchor="middle">append-only, hash-chained</text>
+      <rect class="b" x="610" y="80" width="190" height="64" rx="6"/>
+      <text class="t" x="705" y="107" text-anchor="middle">Promotion gate</text>
+      <text class="s" x="705" y="126" text-anchor="middle">six checks, validation only</text>
+      <rect class="b" x="840" y="80" width="190" height="64" rx="6"/>
+      <text class="t" x="935" y="107" text-anchor="middle">Registry + audit log</text>
+      <text class="s" x="935" y="126" text-anchor="middle">versions, approver, lineage</text>
+      <line class="a" x1="340" y1="112" x2="380" y2="112" marker-end="url(#ah)"/>
+      <text class="l" x="360" y="164" text-anchor="middle">verdict</text>
+
+      <!-- evolution loop -->
+      <rect class="z z-loop" x="120" y="250" width="960" height="170" rx="10"/>
+      <text class="zl zl-loop" x="140" y="276">EVOLUTION LOOP · LangGraph</text>
+      <g>
+        <rect class="b" x="150" y="300" width="135" height="56" rx="6"/><text class="t" x="217" y="324" text-anchor="middle">Evaluate</text><text class="s" x="217" y="342" text-anchor="middle">dev + validation</text>
+        <rect class="b" x="305" y="300" width="135" height="56" rx="6"/><text class="t" x="372" y="324" text-anchor="middle">Diagnose</text><text class="s" x="372" y="342" text-anchor="middle">cluster, label faults</text>
+        <rect class="b" x="460" y="300" width="135" height="56" rx="6"/><text class="t" x="527" y="324" text-anchor="middle">Propose</text><text class="s" x="527" y="342" text-anchor="middle">one module, ≤ 60 lines</text>
+        <rect class="b" x="615" y="300" width="135" height="56" rx="6"/><text class="t" x="682" y="324" text-anchor="middle">Validate</text><text class="s" x="682" y="342" text-anchor="middle">run the candidate</text>
+        <rect class="bw" x="770" y="300" width="135" height="56" rx="6"/><text class="t" x="837" y="324" text-anchor="middle">Approve</text><text class="w" x="837" y="342" text-anchor="middle">a person decides</text>
+        <rect class="b" x="925" y="300" width="135" height="56" rx="6"/><text class="t" x="992" y="324" text-anchor="middle">Deploy</text><text class="s" x="992" y="342" text-anchor="middle">new default</text>
+      </g>
+      <line class="a" x1="285" y1="328" x2="305" y2="328" marker-end="url(#ah)"/>
+      <line class="a" x1="440" y1="328" x2="460" y2="328" marker-end="url(#ah)"/>
+      <line class="a" x1="595" y1="328" x2="615" y2="328" marker-end="url(#ah)"/>
+      <line class="a" x1="750" y1="328" x2="770" y2="328" marker-end="url(#ah)"/>
+      <line class="a" x1="905" y1="328" x2="925" y2="328" marker-end="url(#ah)"/>
+      <polyline class="a" points="992,356 992,388 250,388 250,356" marker-end="url(#ah)"/>
+      <text class="l" x="760" y="406" text-anchor="middle">next round, within limits fixed when the run started</text>
+
+      <!-- control plane <-> loop -->
+      <polyline class="a" points="440,144 440,222 372,222 372,300" marker-end="url(#ah)"/>
+      <text class="l" x="450" y="216">failed dev rollouts</text>
+      <line class="a" x1="690" y1="300" x2="690" y2="144" marker-end="url(#ah)"/>
+      <text class="l" x="700" y="216">scores, lines run</text>
+      <text class="s" x="700" y="232">fail → rejected</text>
+      <line class="a" x1="960" y1="300" x2="960" y2="144" marker-end="url(#ah)"/>
+      <text class="l" x="950" y="216" text-anchor="end">promote, with approver</text>
+
+      <!-- runtime -->
+      <rect class="z z-rt" x="120" y="460" width="960" height="280" rx="10"/>
+      <text class="zl zl-rt" x="300" y="486">RUNTIME · does the work, one episode per case</text>
+      <rect class="b" x="150" y="520" width="230" height="70" rx="6"/>
+      <text class="t" x="265" y="550" text-anchor="middle">Task agent</text>
+      <text class="s" x="265" y="569" text-anchor="middle">LangChain create_agent on Claude</text>
+      <rect class="b" x="150" y="640" width="230" height="64" rx="6"/>
+      <text class="t" x="265" y="667" text-anchor="middle">Recon tools</text>
+      <text class="s" x="265" y="686" text-anchor="middle">read-only lookups, calculate, submit</text>
+      <rect class="b" x="430" y="520" width="250" height="70" rx="6"/>
+      <text class="t" x="555" y="550" text-anchor="middle">Harness middleware</text>
+      <text class="s" x="555" y="569" text-anchor="middle">checks budgets, then calls hooks</text>
+      <rect class="b" x="430" y="640" width="250" height="64" rx="6"/>
+      <text class="t" x="555" y="667" text-anchor="middle">Runtime budgets</text>
+      <text class="s" x="555" y="686" text-anchor="middle">30 turns, 400k tokens per case</text>
+      <rect class="b" x="730" y="500" width="330" height="224" rx="6"/>
+      <text class="t" x="895" y="524" text-anchor="middle">Sandboxed subprocess</text>
+      <text class="s" x="895" y="541" text-anchor="middle">no network, files or secrets</text>
+      <rect class="bw" x="750" y="556" width="140" height="52" rx="5"/><text class="t" x="820" y="578" text-anchor="middle">context.py</text><text class="s" x="820" y="595" text-anchor="middle">what the model sees</text>
+      <rect class="bw" x="900" y="556" width="140" height="52" rx="5"/><text class="t" x="970" y="578" text-anchor="middle">control.py</text><text class="s" x="970" y="595" text-anchor="middle">continue or stop</text>
+      <rect class="bw" x="750" y="620" width="140" height="52" rx="5"/><text class="t" x="820" y="642" text-anchor="middle">action.py</text><text class="s" x="820" y="659" text-anchor="middle">tool args and output</text>
+      <rect class="bw" x="900" y="620" width="140" height="52" rx="5"/><text class="t" x="970" y="642" text-anchor="middle">verify.py</text><text class="s" x="970" y="659" text-anchor="middle">send the agent back</text>
+      <text class="w" x="895" y="700" text-anchor="middle">the only files the loop can write</text>
+
+      <line class="a" x1="380" y1="555" x2="430" y2="555" marker-start="url(#ah)" marker-end="url(#ah)"/>
+      <text class="l" x="405" y="512" text-anchor="middle">each turn</text>
+      <line class="a" x1="680" y1="555" x2="730" y2="555" marker-start="url(#ah)" marker-end="url(#ah)"/>
+      <text class="l" x="705" y="544" text-anchor="middle">hooks</text>
+      <line class="a" x1="265" y1="590" x2="265" y2="640" marker-start="url(#ah)" marker-end="url(#ah)"/>
+      <text class="l" x="275" y="620">tool calls</text>
+      <line class="a" x1="555" y1="640" x2="555" y2="590" marker-end="url(#ah)"/>
+
+      <!-- loop -> runtime -->
+      <line class="a" x1="180" y1="356" x2="180" y2="520" marker-end="url(#ah)"/>
+      <text class="l" x="190" y="446">runs cases on a harness version</text>
+      <polyline class="aw" points="527,356 527,440 895,440 895,500" marker-end="url(#aw)"/>
+      <text class="w" x="540" y="434">one-module patch = a new harness version</text>
+
+      <!-- runtime -> verifier -->
+      <polyline class="a" points="150,555 70,555 70,112 150,112" marker-end="url(#ah)"/>
+      <text class="l" x="58" y="340" text-anchor="middle" transform="rotate(-90 58 340)">submission for each case</text>
+    </svg>
+    </div>
+    <figcaption>The loop can change exactly one thing: the text of a harness module, which then runs in a sandbox. Its state is checkpointed after every step, so a stopped run resumes where it was. Scoring, labels, budgets, records and the promotion decision all sit outside its reach. Validate runs cases through the same runtime path as Evaluate.</figcaption>
+    <div class="key">
+      <span style="--c: var(--cp)">Control plane</span>
+      <span style="--c: var(--loop)">Evolution loop</span>
+      <span style="--c: var(--rt)">Runtime</span>
+      <span style="--c: var(--write)">Writable by the loop, or decided by a person</span>
+    </div>
+  </figure>
+</section>
+
+<section>
+  <h2>What each part may touch</h2>
+  <div class="tablewrap"><table>
+    <tr><th>Part</th><th>Can read</th><th>Can write</th><th>Kept out by</th></tr>
+    <tr><td>Task agent</td><td>Public case data, through tools</td><td>One submission per case</td><td>Read-only database handle; strict submit schema</td></tr>
+    <tr><td>Harness modules</td><td>The conversation and their own per-episode memory</td><td>Hook results only</td><td>Sandbox: import allow-list, no network, files or environment</td></tr>
+    <tr><td>Proposer</td><td>The four module files and the hook contract</td><td>One module file per round</td><td>A write tool with no path argument; diff budget; blocklist</td></tr>
+    <tr><td>Verifier</td><td>Labels and public data</td><td>Nothing</td><td>Its own process; both databases opened read-only</td></tr>
+    <tr><td>Operator</td><td>Everything except labels</td><td>Approve, reject, roll back</td><td>Named in the audit log on every decision</td></tr>
+  </table></div>
+</section>
+
+<section>
+  <h2>How an operator uses it</h2>
+  <p class="note">The order is the real sequence of one improvement cycle. Prefix commands with <code>uv run</code>.</p>
+  <ol class="steps">
+    <li><strong>Set up</strong><span>Generate the synthetic cases and register the seed harness as the default.</span><code>recon init</code></li>
+    <li><strong>Measure the baseline</strong><span>Score the current default on the dev split.</span><code>recon run --split dev</code></li>
+    <li><strong>Start a run</strong><span>The loop evaluates, diagnoses failures, proposes a patch and validates it. Rounds and seeds are fixed here.</span><code>recon evolve start</code></li>
+    <li><strong>Review the candidate</strong><span>Read the diff, the diagnosis and the six gate checks in the console.</span><code>recon console</code></li>
+    <li><strong class="human">Decide</strong><span>Nothing becomes the default without this. Your name goes in the audit log.</span><code>recon evolve approve RUN --approver NAME</code></li>
+    <li><strong>Roll back if needed</strong><span>Point the default at any earlier promoted version in one step.</span><code>recon registry rollback VERSION</code></li>
+  </ol>
+</section>
+
+<section>
+  <h2>Who uses which surface</h2>
+  <div class="tablewrap"><table>
+    <tr><th>Person</th><th>What they do</th><th>Where</th></tr>
+    <tr><td>Reconciliation analyst</td><td>Reads a proposed resolution with its evidence and the verifier result</td><td>Console, case view</td></tr>
+    <tr><td>Ops lead</td><td>Watches accuracy, force-match rate and tokens per solved case by version</td><td>Console, dashboard</td></tr>
+    <tr><td>Platform engineer</td><td>Runs rounds, approves or rejects candidates, rolls back</td><td>CLI and console</td></tr>
+    <tr><td>Governance</td><td>Exports lineage and checks the records were not altered</td><td><code>recon registry export</code>, <code>recon verify-chain</code></td></tr>
+    <tr><td>Another team</td><td>Adds a use case by writing a task pack: tools, cases, verifier</td><td><code>TaskPack</code> interface</td></tr>
+  </table></div>
+</section>
+
+<section>
+  <h2>What it has done so far</h2>
+  <div class="tablewrap"><table>
+    <tr><th>Harness</th><th>Split</th><th class="num">Pass rate</th><th class="num">Tokens per solved case</th><th>Status</th></tr>
+    <tr><td>Seed</td><td>Dev, 1 seed</td><td class="num">35.0%</td><td class="num">248,200</td><td>Starting point</td></tr>
+    <tr><td>Seed</td><td>Validation, 3 seeds</td><td class="num">25.8% ± 5.8</td><td class="num">359,000</td><td></td></tr>
+    <tr><td>Round 1 patch</td><td>Validation, 1 seed</td><td class="num">75.0%</td><td class="num">n/a</td><td>Rejected by the gate: one wrongful force-match</td></tr>
+    <tr><td>Round 2 patch</td><td>Validation, 3 seeds</td><td class="num">95.0% ± 0.0</td><td class="num">187,600</td><td>Approved; current default</td></tr>
+    <tr><td>Round 2 patch</td><td>Dev, 3 seeds</td><td class="num">88.3% ± 2.9</td><td class="num">n/a</td><td></td></tr>
+  </table></div>
+  <p class="note">Claude Sonnet 5.5 on synthetic data. Test splits have not been scored. Two later candidates passed the gate without real gain and were rejected by the operator.</p>
+</section>
+</div>

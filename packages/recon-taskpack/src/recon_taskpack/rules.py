@@ -18,9 +18,13 @@ def round_half_up(value: Decimal) -> int:
     return int(value.quantize(Decimal(1), rounding=ROUND_HALF_UP))
 
 
-def schedule_fee(gross_minor: int, line_count: int, percent_bps: int, fixed_fee_minor: int) -> int:
-    """Fee the schedule allows on one batch: a percentage of gross plus a fixed fee per line."""
-    return round_half_up(Decimal(gross_minor) * percent_bps / BPS) + fixed_fee_minor * line_count
+def schedule_fee(line_amounts: list[int], percent_bps: int, fixed_fee_minor: int) -> int:
+    """Fee the schedule allows on one batch, charged per settled line.
+
+    Each line pays a percentage of its own amount, rounded half-up to the minor unit,
+    plus a fixed fee. Rounding per line means the batch gross alone cannot give the fee.
+    """
+    return sum(round_half_up(Decimal(amount) * percent_bps / BPS) + fixed_fee_minor for amount in line_amounts)
 
 
 def fx_expected(net_minor: int, rate: str | Decimal) -> int:
@@ -66,7 +70,7 @@ def settlement_effect(batch: dict[str, Any], comparison: str, business_date: str
 def bank_effect(line: dict[str, Any], value_date: str) -> int:
     if line["line_type"] == "chargeback_debit":
         return int(line["amount_minor"])
-    if line["value_date"] != value_date:
+    if line["line_type"] == "deposit" and line["value_date"] != value_date:
         return -int(line["amount_minor"])  # funding for this batch that arrived on another day
     return 0
 

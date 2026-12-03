@@ -20,3 +20,5 @@ rewrite an accepted one, supersede it.
 | [0012](0012-offline-simulation.md) | Deterministic test doubles for offline runs | Accepted |
 | [0013](0013-console.md) | Console scope and authentication | Accepted |
 | [0014](0014-scope-and-deferred-work.md) | What v1 leaves out, and why | Accepted |
+| [0015](0015-difficulty-calibration.md) | Difficulty calibration: seed at 35% on dev | Accepted |
+| [0016](0016-run-limits-and-rejection-feedback.md) | Run limits fixed at start; proposer sees earlier gate rejections | Accepted |

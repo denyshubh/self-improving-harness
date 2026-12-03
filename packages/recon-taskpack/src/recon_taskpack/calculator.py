@@ -9,8 +9,8 @@ import ast
 from collections.abc import Callable
 from decimal import ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP, Decimal, DivisionByZero, InvalidOperation, localcontext
 
-MAX_EXPRESSION_CHARS = 2_000
-MAX_NODES = 400
+MAX_EXPRESSION_CHARS = 8_000
+MAX_NODES = 4_000
 MAX_DIGITS = 40
 
 

@@ -27,7 +27,7 @@ class PathsConfig(_Section):
 
 class TaskPackConfig(_Section):
     factory: str = "recon_taskpack.pack:ReconTaskPack"
-    page_size: int = Field(default=10, ge=1, le=50)
+    page_size: int = Field(default=5, ge=1, le=50)
 
 
 class ModelsConfig(_Section):
@@ -84,7 +84,7 @@ class EvolutionConfig(_Section):
 
 
 class GateConfig(_Section):
-    max_mean_tokens_per_case: int = Field(default=80_000, ge=1)
+    max_mean_tokens_per_case: int = Field(default=300_000, ge=1)
     min_improvement: float = Field(default=0.0, ge=0, le=1)
 
 

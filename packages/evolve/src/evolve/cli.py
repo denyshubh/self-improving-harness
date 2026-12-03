@@ -57,6 +57,7 @@ def cmd_run(settings: Settings, args: argparse.Namespace) -> int:
                 seeds=seeds,
                 model_role=args.role,
                 case_ids=tuple(args.case) if args.case else None,
+                use_cache=not args.no_cache,
             )
         )
         stats = compute_stats(batch.records)
@@ -79,6 +80,8 @@ def cmd_evolve(settings: Settings, args: argparse.Namespace) -> int:
                 outcome = orchestrator.resume(args.run_id)
             elif args.action in ("approve", "reject"):
                 outcome = orchestrator.decide(args.run_id, args.action, args.approver or operator(), args.comment)
+            elif args.action == "close":
+                outcome = orchestrator.close_run(args.run_id, args.approver or operator(), args.comment)
             else:
                 outcome = orchestrator.status(args.run_id)
         finally:
@@ -178,10 +181,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--seeds", type=int)
     p.add_argument("--case", action="append", help="limit to a case ID (repeatable)")
     p.add_argument("--run-id")
+    p.add_argument("--no-cache", action="store_true", help="re-run even if a cached rollout exists; the new result supersedes it")
     p.set_defaults(func=cmd_run)
 
     p = sub.add_parser("evolve", help="run or operate the evolution loop")
-    p.add_argument("action", choices=("start", "resume", "approve", "reject", "status"))
+    p.add_argument("action", choices=("start", "resume", "approve", "reject", "close", "status"))
     p.add_argument("run_id", nargs="?")
     p.add_argument("--parent")
     p.add_argument("--approver")
