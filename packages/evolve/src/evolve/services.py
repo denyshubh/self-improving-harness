@@ -16,8 +16,8 @@ from evolve.config import Settings
 from evolve.models import ConfigError, ModelFactory, load_taskpack, load_taskpack_factory
 from evolve.runner import RolloutRunner
 from harness_core.store import SEED_DIR, HarnessStore, load_directory
-from harness_core.taskpack import TaskPack, VerifierClient
-from harness_core.telemetry import configure_telemetry
+from harness_core.taskpack import TaskPack, VerifierClient, split_roles
+from harness_core.telemetry import ATTR_TASKPACK, configure_telemetry, live_span_processor
 
 log = logging.getLogger(__name__)
 
@@ -54,11 +54,19 @@ def open_controlplane(settings: Settings) -> ControlPlane:
 @contextmanager
 def open_services(settings: Settings) -> Iterator[Services]:
     """Open everything a run needs; starts the verifier process and stops it on exit."""
-    configure_telemetry(exporter=settings.telemetry.exporter)
     plane = open_controlplane(settings)
     if plane.registry.default_version() is None:
         raise ConfigError("no default harness is registered. Run `recon init` first.")
     taskpack = load_taskpack(settings)
+    check_taskpack(taskpack)
+    telemetry = settings.telemetry
+    configure_telemetry(
+        service_name=telemetry.service_name,
+        exporter=telemetry.exporter,
+        extra_processors=[live_span_processor(telemetry.live_endpoint)] if telemetry.live_endpoint else (),
+        resource_attributes={ATTR_TASKPACK: taskpack.name},
+        metric_export_interval_s=telemetry.metric_export_interval_s,
+    )
     models = ModelFactory(settings, taskpack)
     verifier = taskpack.open_verifier()
     try:
@@ -89,18 +97,27 @@ def bootstrap(settings: Settings, dataset_seed: int | None = None) -> dict[str, 
     ensure = getattr(load_taskpack_factory(settings), "ensure_dataset", None)
     created = bool(ensure(settings.data_dir, settings.labels_dir, dataset_seed)) if ensure else False
     plane = open_controlplane(settings)
-    spec, sources = load_directory(SEED_DIR)
+    taskpack = load_taskpack(settings)
+    check_taskpack(taskpack)
+    spec, sources = load_directory(Path(getattr(taskpack, "seed_dir", None) or SEED_DIR))
     seed = plane.harnesses.put(spec, sources)
     plane.registry.register_version(seed.version_id, parent_id=None, module=None, diff="", diagnosis=None, actor=BOOTSTRAP_ACTOR)
     if plane.registry.default_version() is None:
         plane.registry.promote(seed.version_id, BOOTSTRAP_ACTOR, {"note": "seed harness registered at bootstrap"})
-    manifest = load_taskpack(settings).dataset_manifest()
+    manifest = taskpack.dataset_manifest()
     return {
         "dataset_created": created,
         "dataset": manifest,
         "seed_version": seed.version_id,
         "default_version": plane.registry.default_version(),
     }
+
+
+def check_taskpack(taskpack: TaskPack) -> None:
+    """Refuse a task pack whose split roles do not match its splits, before anything is spent."""
+    problems = split_roles(taskpack).check(list(taskpack.split_names()))
+    if problems:
+        raise ConfigError(f"task pack {taskpack.name!r} is misconfigured: {'; '.join(problems)}")
 
 
 def lockfile_hash(start: Path | None = None) -> str | None:

@@ -40,6 +40,8 @@ diff_budget_start = 60
 diff_budget_decay = 0.8
 diff_budget_min = 15
 max_clusters = 5
+min_cluster_cases = 2             # a patch must target a failure seen in at least this many dev cases
+diagnoser_max_model_calls = 10
 proposer_attempts = 2
 proposer_max_model_calls = 30
 diagnoser = "llm"                 # "llm" or "heuristic"
@@ -47,11 +49,19 @@ scheduler = "bandit"              # "bandit" or "largest"
 best_of_n_max = 5
 
 [gate]
-max_mean_tokens_per_case = 300000   # recalibrate against the measured seed baseline
+max_mean_tokens_per_case = 300000   # absolute ceiling
+max_tokens_ratio_to_seed = 1.0      # B_tok: no more tokens per case than the seed harness measured on validation
 min_improvement = 0.0
+check_dev = true                    # also gate on dev non-regression and execution on the targeted cluster
 
 [telemetry]
-exporter = "none"                 # "none" or "console"
+# OpenTelemetry. "otlp" exports traces, metrics and logs over OTLP/HTTP to
+# OTEL_EXPORTER_OTLP_ENDPOINT (default http://localhost:4318). Standard OTEL_* variables
+# (OTEL_SDK_DISABLED, OTEL_SERVICE_NAME, OTEL_RESOURCE_ATTRIBUTES, OTEL_<SIGNAL>_EXPORTER) win.
+exporter = "none"                 # "none", "console" or "otlp"
+service_name = "recon-agent"
+metric_export_interval_s = 60
+# live_endpoint = "http://127.0.0.1:8321"   # also send spans to the console's live 3D view (or use `recon --live`)
 
 [console]
 host = "127.0.0.1"

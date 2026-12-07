@@ -22,3 +22,6 @@ rewrite an accepted one, supersede it.
 | [0014](0014-scope-and-deferred-work.md) | What v1 leaves out, and why | Accepted |
 | [0015](0015-difficulty-calibration.md) | Difficulty calibration: seed at 35% on dev | Accepted |
 | [0016](0016-run-limits-and-rejection-feedback.md) | Run limits fixed at start; proposer sees earlier gate rejections | Accepted |
+| [0017](0017-paper-alignment-and-multi-use-case.md) | Seed-relative token budget, two-stage gate, trace search, task-pack extension points | Accepted |
+| [0018](0018-opentelemetry.md) | OpenTelemetry GenAI conventions, metrics and OTLP export | Accepted |
+| [0019](0019-live-3d-view.md) | Live view that tells a run as a five-scene story; OTLP receiver in the console | Accepted |

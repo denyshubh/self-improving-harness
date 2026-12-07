@@ -47,7 +47,9 @@ def make_settings(var: Path, **overrides) -> Settings:
         "models": {"provider": "simulated", "task": "sim-task", "transfer": "sim-transfer", "optimizer": "sim-optimizer"},
         "runner": {"concurrency": 4, "n_seeds": 2, "backoff_base_s": 0.01, "backoff_max_s": 0.02, "max_infra_retries": 2},
         "evolution": {"diagnoser": "heuristic", "max_rounds": 4, "scheduler": "largest"},
-        "gate": {"max_mean_tokens_per_case": 80_000},
+        # The simulated analyst's token costs are not calibrated against a real model, so
+        # tests allow some cost growth; the 1.0 default is pinned in its own test.
+        "gate": {"max_mean_tokens_per_case": 80_000, "max_tokens_ratio_to_seed": 1.5},
     }
     for key, value in overrides.items():
         values[key] = {**values.get(key, {}), **value}

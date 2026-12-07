@@ -1,4 +1,5 @@
-"""Operator console (F16): case view, runs, registry, diffs, metrics, approve / reject / roll back.
+"""Operator console (F16): case view, runs, registry, diffs, metrics, approve / reject / roll back,
+and the live 3D view (``console.live``).
 
 Reads the control plane and the public case data; it never opens labels. Every
 state-changing action requires HTTP Basic credentials: the username is recorded as
@@ -22,6 +23,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from fastapi.templating import Jinja2Templates
 
+from console.live import register_live
 from controlplane.registry import RegistryError, VersionView
 from evolve.config import Settings, load_settings
 from evolve.models import ConfigError, load_taskpack
@@ -77,6 +79,7 @@ def create_app(settings: Settings | None = None, resume: Resume = resume_in_back
     plane: ControlPlane = open_controlplane(settings)
     app = FastAPI(title="Recon Agent console", docs_url=None, redoc_url=None, openapi_url=None)
     basic = HTTPBasic(auto_error=False)
+    register_live(app, plane, settings)
 
     def operator(request: Request, credentials: Annotated[HTTPBasicCredentials | None, Depends(basic)]) -> str:
         token = os.environ.get(TOKEN_ENV, "")

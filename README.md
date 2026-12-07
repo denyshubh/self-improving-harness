@@ -13,7 +13,9 @@ recorded in [docs/decisions](docs/decisions/README.md).
 | | |
 | --- | --- |
 | Built | All 17 features, every Must requirement, and Shoulds FR-17, FR-26, FR-32 |
-| Verified offline | 116 tests, 90% branch coverage, ruff and pyright clean, full loop and experiment report on simulated models |
+| Verified offline | 144 tests, 90% branch coverage, ruff and pyright clean, full loop and experiment report on simulated models |
+| Paper alignment | Seed-relative token budget (B_tok), two-stage gate on validation then dev, recurring-cluster rule, full-trajectory search for the optimizer, one-shot ungated rewrite ([ADR-0017](docs/decisions/0017-paper-alignment-and-multi-use-case.md)) |
+| Observability | OpenTelemetry GenAI conventions for spans and metrics, OTLP export ([ADR-0018](docs/decisions/0018-opentelemetry.md)) |
 | Verified live | Seed harness on dev with `claude-sonnet-5-5`: 21 of 60 (35%), inside the 20-40% calibration target; all failures are the seed's turn limit ([ADR-0015](docs/decisions/0015-difficulty-calibration.md)) |
 | Not yet done | Evolution run and full paid experiment, three-seed baseline, live diagnoser/proposer run, FR-24 merge step. See [ADR-0014](docs/decisions/0014-scope-and-deferred-work.md) |
 
@@ -57,7 +59,8 @@ uv run recon run --split dev --case CASE-0001 --seeds 1
 | `recon registry list\|export\|diff A B\|rollback V` | Inspect versions, export lineage, roll back |
 | `recon verify-chain` | Recompute the trace-store and registry hash chains |
 | `recon export-traces FILE` | Parquet export of every rollout |
-| `recon console` | Operator console on http://127.0.0.1:8321 |
+| `recon console` | Operator console on http://127.0.0.1:8321; live view at `/live` |
+| `recon --live <command>` | Also send OpenTelemetry spans to the console's live view |
 
 `recon experiment` spends real money on a real provider: every split, several seeds,
 five methods and a transfer run. Check `config/default.toml` budgets first.
@@ -110,12 +113,70 @@ Implement the `TaskPack` and `VerifierClient` protocols in `harness_core/taskpac
 (tools, prompts, cases, a verifier process, a blocklist), then point
 `taskpack.factory` at it. Nothing in `harness-core`, `controlplane` or `evolve` changes.
 
+Optional members, all looked up only if present:
+
+| Member | Use |
+| --- | --- |
+| `split_roles` | Your split names for dev, validation, test and the primary test split. Checked before any spend |
+| `split_titles` | Split names as they appear in reports |
+| `seed_dir` | Your own seed harness instead of the generic one |
+| `blocked_patterns` | Regexes a patch must not match (FR-20) |
+| `process_flags(case, submission, events)` | Per-episode process checks, reported as rates (recon: `unverified_submission`) |
+| `guarded_flags` | Process flags the promotion gate must not let rise |
+
+Run each use case with its own config file (`RECON_CONFIG`) and `paths.var_dir`, so its
+data, labels, registry and traces stay separate. Calibrate the seed to 20-40% on dev
+before evolving (ADR-0015), and keep `gate.max_tokens_ratio_to_seed` at 1.0 unless a
+recorded decision loosens it.
+
 ## Configuration and secrets
 
 `config/default.toml` holds every model ID and budget. Override with
 `RECON_<SECTION>__<KEY>` environment variables or `.env`. The API key is read only from
 the environment; it is never written to settings, logs, traces or the console.
 Console approve/reject/rollback needs `RECON_CONSOLE_TOKEN`; without it they are disabled.
+
+### Telemetry
+
+All tracing and monitoring is OpenTelemetry ([ADR-0018](docs/decisions/0018-opentelemetry.md)).
+Spans follow the GenAI conventions (`invoke_agent`, `chat`, `execute_tool`), plus
+`evolve {stage}`, `rollout batch` and `promotion gate`. Metrics include
+`gen_ai.client.token.usage`, `gen_ai.client.operation.duration` and `harness.*`
+counters. To export to a collector:
+
+```bash
+RECON_TELEMETRY__EXPORTER=otlp OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318 uv run recon evolve start
+```
+
+Standard `OTEL_*` variables take precedence. Message content is never recorded.
+
+### Live view
+
+The console's `/live` page tells a run as a five-scene story in plain words
+([ADR-0019](docs/decisions/0019-live-3d-view.md)): the AI works through cases, the analyst
+finds the most common fixable cause, the engineer rewrites one page of the playbook (the
+harness), the current and trial playbooks take the same exam, and a better one becomes
+the next version. Start the console, then start the job with `--live`:
+
+```bash
+uv run recon console
+```
+
+```bash
+uv run recon --live evolve start
+```
+
+**Live** follows the newest run. **Guided tour** steps through any recorded run with
+Back, Play and Next (arrow keys and space), which is the mode for presenting. "Technical
+names" adds the engineering name under each label, and "Details" shows clusters, gate
+checks and the event feed.
+
+`--live` adds a second OTLP trace exporter aimed at the console (`/v1/traces`), next to
+whatever `telemetry.exporter` sends. Set `telemetry.live_endpoint` to make it permanent,
+or forward traces to the console from your collector. Scores and decisions are read from
+the registry and trace store, not from telemetry. The page uses three.js and GSAP, both
+vendored; GSAP is free for commercial use under its own no-charge licence, which is not
+an open-source licence.
 
 ## Safety properties, and the test that holds each
 

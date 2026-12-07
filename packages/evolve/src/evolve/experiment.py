@@ -24,10 +24,10 @@ from evolve.baselines import MethodResult, evaluate
 from evolve.orchestrator import EvolutionOrchestrator
 from evolve.report import render_markdown
 from evolve.services import Services, run_metadata
+from harness_core.taskpack import split_roles, split_title
 
 log = logging.getLogger(__name__)
 
-TEST_SPLITS = ("test_id", "test_ood")
 PAYBACK_HORIZON = 500
 
 
@@ -43,7 +43,8 @@ def _score(services: Services, run_id: str, method: MethodResult, splits: tuple[
 
 
 def ablations(services: Services, run_id: str, final_version: str, seed_version: str) -> list[dict[str, Any]]:
-    """Revert each accepted patch on its own and re-score (protocol step 5)."""
+    """Revert each accepted patch on its own and re-score on every test split (protocol step 5)."""
+    test_splits = split_roles(services.taskpack).test
     lineage: list[VersionView] = services.registry.lineage(final_version)
     patches = [view for view in lineage if view.parent_id is not None and view.module]
     final = services.harnesses.get(final_version)
@@ -60,10 +61,11 @@ def ablations(services: Services, run_id: str, final_version: str, seed_version:
             ablated.version_id, parent_id=final_version, module=patch.module, diff=f"ablation: revert {patch.version_id}",
             diagnosis={"ablation_of": patch.version_id}, actor="experiment:ablation", run_id=run_id,
         )  # fmt: skip
-        stats, _, _ = evaluate(services, run_id, ablated.version_id, "test_id", purpose="ablation")
-        rows.append(
-            {"removed": patch.version_id, "module": patch.module, "version": ablated.version_id, "test_id": stats.model_dump(mode="json")}
-        )
+        scores = {
+            split: evaluate(services, run_id, ablated.version_id, split, purpose="ablation")[0].model_dump(mode="json")
+            for split in test_splits
+        }
+        rows.append({"removed": patch.version_id, "module": patch.module, "version": ablated.version_id, "scores": scores})
     return rows
 
 
@@ -81,12 +83,18 @@ def run_experiment(services: Services, *, approver: str, run_id: str | None = No
     seed_version = services.registry.default_version()
     assert seed_version is not None
     all_splits = tuple(services.taskpack.split_names())
+    roles = split_roles(services.taskpack)
+    test_splits, primary = roles.test, roles.primary_test
     report: dict[str, Any] = {
         "run_id": run_id,
         "started_at": datetime.now(UTC).isoformat(timespec="seconds"),
         "metadata": run_metadata(services, seed_version),
         "simulated": services.models.simulated,
-    }
+        "splits": {
+            "dev": roles.dev, "validation": roles.validation, "test": list(test_splits), "primary_test": primary,
+            "titles": {split: split_title(services.taskpack, split) for split in all_splits},
+        },
+    }  # fmt: skip
 
     seed_method = MethodResult("seed", seed_version)
     methods: dict[str, MethodResult] = {"seed": seed_method}
@@ -100,27 +108,27 @@ def run_experiment(services: Services, *, approver: str, run_id: str | None = No
     evolved = MethodResult("evolved", outcome.state["parent"], search_tokens=int(outcome.state.get("search_tokens", 0)))
     evolved.notes.append(f"stopped: {outcome.state.get('stop_reason')}; promoted {len(outcome.state.get('promoted', []))} patches")
     methods["evolved"] = evolved
-    scores["evolved"] = _score(services, run_id, evolved, TEST_SPLITS, "task")
+    scores["evolved"] = _score(services, run_id, evolved, test_splits, "task")
 
     if not skip_baselines:
-        seed_test = SplitStats.model_validate(scores["seed"]["test_id"])
-        evolved_test = SplitStats.model_validate(scores["evolved"]["test_id"])
+        seed_test = SplitStats.model_validate(scores["seed"][primary])
+        evolved_test = SplitStats.model_validate(scores["evolved"][primary])
         n = baselines.matched_n(
             seed_test.tokens_per_case, evolved_test.tokens_per_case, evolved.search_tokens, PAYBACK_HORIZON,
             services.settings.evolution.best_of_n_max,
         )  # fmt: skip
         methods["best_of_n"] = MethodResult("best_of_n", seed_version, extra={"n": n})
         scores["best_of_n"] = {
-            split: baselines.best_of_n(services, run_id, seed_version, split, n).model_dump(mode="json") for split in TEST_SPLITS
+            split: baselines.best_of_n(services, run_id, seed_version, split, n).model_dump(mode="json") for split in test_splits
         }
         methods["reflection"] = baselines.prompt_reflection(services, run_id, seed_version)
-        scores["reflection"] = _score(services, run_id, methods["reflection"], TEST_SPLITS, "task")
+        scores["reflection"] = _score(services, run_id, methods["reflection"], test_splits, "task")
         methods["ungated"] = baselines.ungated_rewrite(services, run_id, seed_version)
-        scores["ungated"] = _score(services, run_id, methods["ungated"], TEST_SPLITS, "task")
+        scores["ungated"] = _score(services, run_id, methods["ungated"], test_splits, "task")
 
-    transfer = {name: _score(services, run_id, method, TEST_SPLITS, "transfer") for name, method in methods.items() if name != "best_of_n"}
-    seed_test = SplitStats.model_validate(scores["seed"]["test_id"])
-    evolved_test = SplitStats.model_validate(scores["evolved"]["test_id"])
+    transfer = {name: _score(services, run_id, method, test_splits, "transfer") for name, method in methods.items() if name != "best_of_n"}
+    seed_test = SplitStats.model_validate(scores["seed"][primary])
+    evolved_test = SplitStats.model_validate(scores["evolved"][primary])
     report.update(
         {
             "finished_at": datetime.now(UTC).isoformat(timespec="seconds"),
@@ -138,7 +146,7 @@ def run_experiment(services: Services, *, approver: str, run_id: str | None = No
             "transfer": transfer,
             "ablations": ablations(services, run_id, evolved.harness_version, seed_version),
             "payback_cases": payback_cases(evolved.search_tokens, seed_test, evolved_test),
-            "evolution": {key: outcome.state.get(key) for key in ("stop_reason", "promoted", "round", "search_tokens")},
+            "evolution": {key: outcome.state.get(key) for key in ("stop_reason", "promoted", "round", "search_tokens", "token_budget")},
             "integrity": {
                 "traces": services.traces.verify().ok,
                 "registry": services.registry.verify().ok,

@@ -6,9 +6,18 @@ A candidate passes only if every check passes:
 2. its validation pass rate is not below its parent's (plus an optional margin);
 3. its wrongful force-match rate is not above its parent's;
 4. its mean tokens per case are within budget;
-5. it raised no more hook errors than its parent.
+5. it raised no more hook errors than its parent;
+6. it was scored on as many cases and seeds as its parent;
+7. the rate of each guarded task-pack process flag is not above its parent's.
 
-Test splits never reach this module (NFR-12): callers pass validation statistics only.
+When dev evidence is supplied (the second stage, run only once the validation checks
+pass), two more checks join, as the paper's Stage 3 requires:
+
+8. its dev pass rate is not below its parent's;
+9. its changed lines executed in a dev rollout of the failure cluster it was written
+   for, so the patch is shown to reach the failure it claims to fix.
+
+Test splits never reach this module (NFR-12): callers pass dev and validation statistics only.
 """
 
 import ast
@@ -27,6 +36,9 @@ class GatePolicy(BaseModel):
     max_mean_tokens_per_case: int
     min_improvement: float = 0.0
     epsilon: float = 1e-9
+    guarded_flags: tuple[str, ...] = ()
+    # How the token budget was derived, kept with the decision for the audit record.
+    budget_basis: str = ""
 
 
 class GateCheck(BaseModel):
@@ -113,6 +125,9 @@ def evaluate_gate(
     changed_lines: Iterable[int],
     executed_lines: Iterable[int],
     policy: GatePolicy,
+    dev_candidate: SplitStats | None = None,
+    dev_parent: SplitStats | None = None,
+    target_executed_lines: Iterable[int] | None = None,
 ) -> GateDecision:
     changed, executed = set(changed_lines), set(executed_lines)
     hit = changed & executed
@@ -139,7 +154,10 @@ def evaluate_gate(
         GateCheck(
             name="tokens_within_budget",
             passed=candidate.tokens_per_case <= policy.max_mean_tokens_per_case,
-            detail=f"{candidate.tokens_per_case:.0f} mean tokens per case, budget {policy.max_mean_tokens_per_case}",
+            detail=(
+                f"{candidate.tokens_per_case:.0f} mean tokens per case, budget {policy.max_mean_tokens_per_case}"
+                + (f" ({policy.budget_basis})" if policy.budget_basis else "")
+            ),
         ),
         GateCheck(
             name="hook_errors_not_increased",
@@ -152,4 +170,30 @@ def evaluate_gate(
             detail=(f"candidate {candidate.n_cases} cases x {candidate.n_seeds} seeds, parent {parent.n_cases} x {parent.n_seeds}"),
         ),
     ]
+    for flag in policy.guarded_flags:
+        ours, theirs = candidate.flag_rates.get(flag, 0.0), parent.flag_rates.get(flag, 0.0)
+        checks.append(
+            GateCheck(
+                name=f"{flag}_not_increased",
+                passed=ours <= theirs + policy.epsilon,
+                detail=f"candidate {ours:.4f} vs parent {theirs:.4f}",
+            )
+        )
+    if dev_candidate is not None and dev_parent is not None:
+        checks.append(
+            GateCheck(
+                name="dev_not_regressed",
+                passed=dev_candidate.pass_rate + policy.epsilon >= dev_parent.pass_rate,
+                detail=f"candidate {dev_candidate.pass_rate:.4f} vs parent {dev_parent.pass_rate:.4f} on dev",
+            )
+        )
+    if target_executed_lines is not None:
+        on_target = changed & set(target_executed_lines)
+        checks.append(
+            GateCheck(
+                name="changed_lines_executed_on_target",
+                passed=bool(on_target),
+                detail=f"{len(on_target)} of {len(changed)} changed executable lines ran on the targeted failure cluster",
+            )
+        )
     return GateDecision(passed=all(check.passed for check in checks), checks=tuple(checks))

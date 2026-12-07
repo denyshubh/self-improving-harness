@@ -1,6 +1,7 @@
 """Runs one case with one harness version: the task agent's runtime (F1, F5)."""
 
 import time
+import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any
@@ -15,6 +16,7 @@ from harness_core.middleware import EpisodeLimits, EpisodeRecorder, HarnessMiddl
 from harness_core.session import HarnessSession
 from harness_core.store import LoadedHarness
 from harness_core.taskpack import Case, SubmissionSink, TaskPack
+from harness_core.telemetry import ATTR_CASE_ID, ATTR_HARNESS_VERSION, ATTR_STOP_REASON, ATTR_TURN, agent_span
 
 
 @dataclass(frozen=True)
@@ -55,6 +57,8 @@ def run_episode(
     limits: EpisodeLimits,
     prompt_addendum: str = "",
     extra_middleware: Sequence[AgentMiddleware] = (),
+    provider: str = "anthropic",
+    request_model: str | None = None,
 ) -> EpisodeResult:
     """Run the task agent on one case. API errors propagate so the caller can retry them."""
     limits = effective_limits(harness, limits)
@@ -75,18 +79,30 @@ def run_episode(
             sink=sink,
             submit_tool_name=taskpack.submit_tool_name,
             model_name=model_name,
+            provider=provider,
+            request_model=request_model or model_name,
         )
         agent = create_agent(model, tools, system_prompt=system_prompt, middleware=[middleware, *extra_middleware])
-        try:
-            agent.invoke(
-                {"messages": [HumanMessage(content=taskpack.case_prompt(case))]},
-                config={"recursion_limit": 10 * limits.max_turns + 25},
-            )
-        except GraphRecursionError:
-            recorder.stop("budget_exceeded:steps")
-        if sink.submission is not None:
-            # A submission accepted on the final tool call ends the run via the tools node.
-            recorder.stop_reason = "submitted"
+        with agent_span(
+            taskpack.name,
+            provider=provider,
+            request_model=request_model or model_name,
+            agent_version=harness.version_id,
+            conversation_id=f"{case.case_id}-{uuid.uuid4().hex[:12]}",
+            attributes={ATTR_CASE_ID: case.case_id, ATTR_HARNESS_VERSION: harness.version_id},
+        ) as span:
+            try:
+                agent.invoke(
+                    {"messages": [HumanMessage(content=taskpack.case_prompt(case))]},
+                    config={"recursion_limit": 10 * limits.max_turns + 25},
+                )
+            except GraphRecursionError:
+                recorder.stop("budget_exceeded:steps")
+            if sink.submission is not None:
+                # A submission accepted on the final tool call ends the run via the tools node.
+                recorder.stop_reason = "submitted"
+            span.set_attribute(ATTR_STOP_REASON, recorder.stop_reason or "ended")
+            span.set_attribute(ATTR_TURN, recorder.turns)
         hook_errors = [error.as_dict() for error in session.errors]
     executed = session.executed_lines.as_dict()
     return EpisodeResult(

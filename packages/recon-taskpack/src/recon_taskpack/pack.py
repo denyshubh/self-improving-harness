@@ -2,12 +2,12 @@
 
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 
 from langchain_core.language_models import BaseChatModel
 from langchain_core.tools import BaseTool
 
-from harness_core.taskpack import Case, SubmissionSink, VerifierClient
+from harness_core.taskpack import Case, SplitRoles, SubmissionSink, VerifierClient
 from recon_taskpack.prompts import SYSTEM_PROMPT, case_prompt
 from recon_taskpack.simulation import PROFILES, SimulatedAnalyst
 from recon_taskpack.store import DATA_FILENAME, LABELS_FILENAME, ReadOnlyStore
@@ -16,12 +16,30 @@ from recon_taskpack.verifier.client import SubprocessVerifier
 
 # Any record, case, merchant or plan identifier in a patch is a task-specific hack (FR-20).
 BLOCKED_PATTERNS = (r"\b(?:LED|STL|BNK|CASE|MER|PLAN)-\d{3,}\b",)
+ESCALATION_CATEGORIES = ["unexplained_variance"]
+CALCULATOR_TOOL = "calculate"
 
 
 class ReconTaskPack:
     name = "recon"
     submit_tool_name = SUBMIT_TOOL
     blocked_patterns = BLOCKED_PATTERNS
+    split_roles = SplitRoles(dev="dev", validation="validation", test=("test_id", "test_ood"), primary_test="test_id")
+    split_titles: ClassVar[dict[str, str]] = {"test_id": "In-distribution test", "test_ood": "Out-of-distribution test"}
+    # Plain-language names for this pack's failure reasons, for the live view (optional member).
+    failure_titles: ClassVar[dict[str, str]] = {
+        "wrongful_escalation": "Gave up too early",
+        "wrongful_force_match": "Forced a wrong match",
+        "extra_id": "One match too many",
+        "missing_id": "Left an item out",
+        "amount_off": "Wrong amount",
+        "equation_mismatch": "Numbers did not add up",
+        "wrong_category": "Wrong category",
+        "wrong_currency": "Wrong currency",
+    }
+    # Reported, not gated: an evolved harness that resolves more cases may submit more
+    # often, so a higher rate of unverified submissions is not by itself a regression.
+    guarded_flags: tuple[str, ...] = ()
 
     def __init__(self, data_dir: Path, labels_dir: Path, page_size: int = 5) -> None:
         self._data_path = Path(data_dir) / DATA_FILENAME
@@ -79,6 +97,16 @@ class ReconTaskPack:
                 if abs(row[key]) >= 1_000:
                     literals.add(str(abs(row[key])))
         return frozenset(literals)
+
+    @staticmethod
+    def process_flags(case: Case, submission: dict[str, Any] | None, events: Sequence[dict[str, Any]]) -> dict[str, bool]:
+        """The reconciliation counterpart of the paper's "unverified exit": a resolution with
+        an adjustment submitted without a single successful exact-arithmetic call (FR-3)."""
+        resolves = submission is not None and list(submission.get("categories", [])) != ESCALATION_CATEGORIES
+        calculated = any(
+            e.get("type") == "tool" and e.get("name") == CALCULATOR_TOOL and e.get("status") not in ("error", "blocked") for e in events
+        )
+        return {"unverified_submission": resolves and not calculated}
 
     def simulated_model(self, role: str, seed: int) -> BaseChatModel:
         """Offline stand-in for the task model. See :mod:`recon_taskpack.simulation`."""

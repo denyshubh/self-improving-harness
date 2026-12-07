@@ -23,25 +23,43 @@ def _tokens(value: float | None) -> str:
     return "n/a" if value is None else f"{value:,.0f}"
 
 
+DEFAULT_SPLITS = {"test": ["test_id", "test_ood"], "primary_test": "test_id",
+                  "titles": {"test_id": "In-distribution test", "test_ood": "Out-of-distribution test"}}  # fmt: skip
+
+
 def _table(scores: dict[str, dict[str, Any]], split: str) -> list[str]:
+    flags = sorted({flag for by_split in scores.values() for flag in (by_split.get(split) or {}).get("flag_rates", {})})
     lines = [
-        "| Method | Accuracy % | Force-match % | Tokens / case | Tokens / solved | Seeds |",
-        "| --- | ---: | ---: | ---: | ---: | ---: |",
+        "| Method | Accuracy % | Force-match % | "
+        + "".join(f"{flag} % | " for flag in flags)
+        + "Tokens / case | Tokens / solved | Seeds |",
+        "| --- | ---: | ---: | " + "---: | " * len(flags) + "---: | ---: | ---: |",
     ]
     for name, by_split in scores.items():
         stats = by_split.get(split)
         if not stats:
             continue
+        rates = stats.get("flag_rates", {})
         lines.append(
             f"| {METHOD_TITLES.get(name, name)} | {_pct(stats, 'pass_rate')} | {_pct(stats, 'force_match_rate')} | "
-            f"{_tokens(stats['tokens_per_case'])} | {_tokens(stats['tokens_per_solved'])} | {stats['n_seeds']} |"
+            + "".join(f"{100 * rates.get(flag, 0.0):.1f} | " for flag in flags)
+            + f"{_tokens(stats['tokens_per_case'])} | {_tokens(stats['tokens_per_solved'])} | {stats['n_seeds']} |"
         )
     return lines
 
 
+def _budget(budget: dict[str, Any] | None) -> str:
+    if not budget:
+        return "n/a"
+    return f"{int(budget['value']):,} tokens per case ({budget.get('basis', '')})"
+
+
 def render_markdown(report: dict[str, Any]) -> str:
     meta = report["metadata"]
-    out = [f"# Recon Agent experiment report: {report['run_id']}", ""]
+    splits = report.get("splits") or DEFAULT_SPLITS
+    titles: dict[str, str] = splits.get("titles", {})
+    primary = splits["primary_test"]
+    out = [f"# Experiment report: {report['run_id']}", ""]
     if report.get("simulated"):
         out += [SIMULATED_BANNER]
     out += [
@@ -54,11 +72,11 @@ def render_markdown(report: dict[str, Any]) -> str:
         "Scores are means over seeds, shown with the sample standard deviation. Test splits were scored only for this report.",
         "",
     ]
-    for split, title in (("test_id", "In-distribution test"), ("test_ood", "Out-of-distribution test")):
-        out += [f"## {title} (primary model)", "", *_table(report["scores"], split), ""]
+    for split in splits["test"]:
+        out += [f"## {titles.get(split, split)} (primary model)", "", *_table(report["scores"], split), ""]
     out += ["## Cross-model transfer (frozen harnesses, no retuning)", ""]
-    for split in ("test_id", "test_ood"):
-        out += [f"### {split}", "", *_table(report["transfer"], split), ""]
+    for split in splits["test"]:
+        out += [f"### {titles.get(split, split)}", "", *_table(report["transfer"], split), ""]
 
     evolution = report.get("evolution", {})
     out += [
@@ -66,6 +84,7 @@ def render_markdown(report: dict[str, Any]) -> str:
         "",
         f"- Evolution stopped after round {evolution.get('round')} ({evolution.get('stop_reason')}); "
         f"promoted patches: {len(evolution.get('promoted') or [])}",
+        f"- Gate token budget (B_tok): {_budget(evolution.get('token_budget'))}",
         "",
         "| Method | Final harness | Search tokens | Notes |",
         "| --- | --- | ---: | --- |",
@@ -79,7 +98,7 @@ def render_markdown(report: dict[str, Any]) -> str:
         "Runtime tokens (per case, above) and search tokens (this table) are reported separately.",
         f"Search payback: {'not reached (no per-solved-case saving)' if payback is None else f'{payback:,.0f} production cases'}.",
         "",
-        "## Ablations (in-distribution test)",
+        "## Ablations",
         "",
     ]
     rows = report.get("ablations") or []
@@ -89,7 +108,9 @@ def render_markdown(report: dict[str, Any]) -> str:
         if "skipped" in row:
             out.append(f"- Removing `{row['removed']}` ({row['module']}): skipped, {row['skipped']}.")
         else:
-            out.append(f"- Removing `{row['removed']}` ({row['module']}): accuracy {_pct(row['test_id'], 'pass_rate')} %.")
+            scores = row.get("scores") or {primary: row.get(primary)}
+            parts = [f"{titles.get(split, split)} {_pct(stats, 'pass_rate')} %" for split, stats in scores.items() if stats]
+            out.append(f"- Removing `{row['removed']}` ({row['module']}): accuracy {'; '.join(parts)}.")
     integrity = report.get("integrity", {})
     out += [
         "",

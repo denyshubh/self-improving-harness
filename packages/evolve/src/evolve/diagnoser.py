@@ -4,6 +4,12 @@ Clustering is deterministic: failed dev rollouts are grouped by verifier reason 
 for episodes that never submitted, by how they stopped). Labelling each cluster as a
 harness fault or a model limit is done by the optimizer model, with a transparent
 rule-based fallback. Only harness-fault clusters are handed to the proposer.
+
+The labeller follows the paper's attribution rule: a failure is the harness's when the
+model's reasoning was on track (or the case is solved on another try) but tooling,
+context or stopping let it down; it is a model limit when tools ran cleanly and the
+observations stayed in context, yet the reasoning was wrong. Beyond the condensed
+examples it can search and read every dev trajectory in full (``trace_tools``).
 """
 
 import json
@@ -19,14 +25,17 @@ from pydantic import BaseModel, ConfigDict, Field
 from controlplane.traces import RolloutRecord
 from evolve.models import ModelHandle
 from evolve.models import limited_middleware as _limited
+from evolve.trace_tools import NO_SUBMISSION_REASONS, TraceExplorer, signature_key
 from harness_core.contract import MODULE_NAMES
 from harness_core.middleware import usage_tokens
 from harness_core.store import LoadedHarness
+from harness_core.telemetry import agent_span
 
 log = logging.getLogger(__name__)
 
 Label = Literal["harness_fault", "model_limit"]
-NO_SUBMISSION_REASONS = ("no_submission", "budget_exceeded")
+__all__ = ["NO_SUBMISSION_REASONS", "Cluster", "cluster_failures", "condense", "diagnose"]
+STEP_TEXT_CHARS = 200
 
 
 class Cluster(BaseModel):
@@ -41,6 +50,11 @@ class Cluster(BaseModel):
     example_case_ids: tuple[str, ...]
     mean_turns: float
     hook_errors: int
+    # Distinct dev cases in the cluster, all of them, and how many of those cases pass on
+    # another seed or under another version: the paper's "solved on retry" signal.
+    n_cases: int = 0
+    member_case_ids: tuple[str, ...] = ()
+    solved_elsewhere: int = 0
     label: Label | None = None
     suspect_module: str | None = None
     rationale: str = ""
@@ -64,10 +78,7 @@ class DiagnosisArgs(BaseModel):
     labels: list[ClusterLabel]
 
 
-def _signature(record: RolloutRecord) -> tuple[str, str | None]:
-    if record.reason in NO_SUBMISSION_REASONS:
-        return record.reason, record.stop_reason[:80]
-    return record.reason, None
+_signature = signature_key
 
 
 def cluster_failures(records: list[RolloutRecord], max_clusters: int = 5) -> list[Cluster]:
@@ -89,6 +100,8 @@ def cluster_failures(records: list[RolloutRecord], max_clusters: int = 5) -> lis
                 count=len(members),
                 share=len(members) / len(failed),
                 example_case_ids=cases[:5],
+                n_cases=len(cases),
+                member_case_ids=cases,
                 mean_turns=sum(r.turns for r in members) / len(members),
                 hook_errors=sum(len(r.hook_errors) for r in members),
             )
@@ -105,10 +118,16 @@ def condense(record: RolloutRecord, max_steps: int = 40) -> dict[str, Any]:
         if kind == "model":
             last_text = str(event.get("text", ""))[:300]
             calls = ", ".join(f"{c['name']}({json.dumps(c.get('args', {}))[:120]})" for c in event.get("tool_calls", []))
-            steps.append(f"turn {event['turn']}: model -> {calls or 'text reply'} [{event.get('input_tokens', 0)} tokens in]")
+            said = " ".join(str(event.get("text", "")).split())[:STEP_TEXT_CHARS]
+            steps.append(
+                f"turn {event['turn']}: model -> {calls or 'text reply'} [{event.get('input_tokens', 0)} tokens in]"
+                + (f' says "{said}"' if said else "")
+            )
         elif kind == "tool":
+            result = " ".join(str(event.get("content", "")).split())[:STEP_TEXT_CHARS]
             steps.append(
                 f"  tool {event['name']}: {event.get('status')} ({event.get('raw_chars', 0)} chars) modules={event.get('modules')}"
+                + (f" -> {result}" if result else "")
             )
         elif kind == "hook":
             steps.append(
@@ -181,7 +200,9 @@ def heuristic_label(cluster: Cluster, members: list[RolloutRecord]) -> Cluster:
 
 
 DIAGNOSER_PROMPT = """\
-You diagnose why an AI agent failed tasks, to decide whether its harness can be fixed.
+You diagnose why an AI agent failed tasks, to decide whether its harness can be fixed. \
+Harness edits cost real search budget, so label a cluster harness_fault only when the \
+evidence shows the harness let a capable agent down.
 
 The agent is driven by a harness of four code modules. The harness never changes the \
 model or the task prompt:
@@ -191,13 +212,18 @@ model or the task prompt:
 - verify: can send the agent back to work when it tries to stop.
 
 For each failure cluster decide:
-- harness_fault: the agent's reasoning was on track but tooling, context or stopping \
-failed it (stopped early, never submitted, lost earlier results, looped, drowned in \
-raw output). Name the one module best placed to fix it.
-- model_limit: the agent had what it needed and still reasoned or calculated wrongly.
+- harness_fault: the agent's reasoning was on track, or the same case passes on another \
+try (`solved_elsewhere`), but tooling, context or stopping failed it: it stopped early, \
+never submitted, lost earlier results from context, looped on the same call, or drowned \
+in raw output. Name the one module best placed to fix it.
+- model_limit: tool calls ran cleanly and the needed observations stayed in context, \
+yet the agent still reasoned or calculated wrongly. Do not propose a harness fix for that.
 
-Judge only from the evidence given. When a passing run of the same case is shown, \
-compare the two. Call `record_diagnosis` exactly once with one label per cluster.
+Compare what the model said it would do with what it then did: a gap between the two \
+points at the harness. When a passing run of the same case exists, compare the two. \
+Use `list_runs`, `read_run` and `search_runs` to read full trajectories and check that \
+a pattern recurs across cases before you call it a harness fault; `harness_history` \
+shows earlier patches. Then call `record_diagnosis` exactly once with one label per cluster.
 """
 
 
@@ -206,6 +232,8 @@ def llm_label(
     evidence: dict[str, Any],
     harness: LoadedHarness,
     handle: ModelHandle,
+    explorer: TraceExplorer | None = None,
+    max_model_calls: int = 10,
 ) -> tuple[dict[str, ClusterLabel], int]:
     """Ask the optimizer model to label clusters. Returns labels by cluster ID (possibly partial) and tokens used."""
     captured: dict[str, ClusterLabel] = {}
@@ -224,18 +252,24 @@ def llm_label(
         description="Record one label per failure cluster.",
         args_schema=DiagnosisArgs,
     )
+    tools: list[Any] = [tool, *(explorer.tools() if explorer is not None else [])]
     agent = create_agent(
         handle.model,
-        [tool],
+        tools,
         system_prompt=DIAGNOSER_PROMPT,
-        middleware=_limited(4, handle),
+        middleware=_limited(max_model_calls, handle),
     )
     request = {
-        "clusters": [c.model_dump(mode="json", exclude={"label", "suspect_module", "rationale", "labelled_by"}) for c in clusters],
+        "clusters": [
+            c.model_dump(mode="json", exclude={"label", "suspect_module", "rationale", "labelled_by", "member_case_ids"}) for c in clusters
+        ],
         "evidence": evidence,
         "current_harness_modules": {module: harness.source_of(module) for module in MODULE_NAMES},
     }
-    state = agent.invoke({"messages": [HumanMessage(content=json.dumps(request, indent=1))]}, config={"recursion_limit": 40})
+    with agent_span("diagnoser", provider=handle.provider, request_model=handle.model_id, agent_version=harness.version_id):
+        state = agent.invoke(
+            {"messages": [HumanMessage(content=json.dumps(request, indent=1))]}, config={"recursion_limit": 6 * max_model_calls + 20}
+        )
     return captured, usage_tokens(state["messages"])
 
 
@@ -247,9 +281,15 @@ def diagnose(
     max_clusters: int,
     mode: str,
     handle: ModelHandle | None,
+    explorer: TraceExplorer | None = None,
+    max_model_calls: int = 10,
 ) -> tuple[list[Cluster], dict[str, Any], int]:
     """Cluster and label the failures of one dev evaluation. Returns clusters, evidence and tokens used."""
-    clusters = cluster_failures(records, max_clusters)
+    passing_cases = {r.case_id for r in [*records, *history] if r.passed}
+    clusters = [
+        c.model_copy(update={"solved_elsewhere": len(set(c.member_case_ids) & passing_cases)})
+        for c in cluster_failures(records, max_clusters)
+    ]
     tokens = 0
     if not clusters:
         return [], {}, 0
@@ -257,7 +297,7 @@ def diagnose(
     labels: dict[str, ClusterLabel] = {}
     if mode == "llm" and handle is not None:
         try:
-            labels, tokens = llm_label(clusters, evidence, harness, handle)
+            labels, tokens = llm_label(clusters, evidence, harness, handle, explorer, max_model_calls)
         except Exception as exc:
             from evolve.models import is_config_error, is_infra_error
 

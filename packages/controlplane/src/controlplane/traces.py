@@ -37,6 +37,7 @@ class RolloutRecord(BaseModel):
     events: list[dict[str, Any]] = Field(default_factory=list)
     hook_errors: list[dict[str, Any]] = Field(default_factory=list)
     executed_lines: dict[str, list[int]] = Field(default_factory=dict)
+    flags: dict[str, bool] = Field(default_factory=dict)
     infra_retries: int = 0
     seq: int | None = None
     ts: str | None = None
@@ -96,6 +97,15 @@ class TraceStore:
         rows = self._table.query({"cache_key": key}, newest_first=True, limit=1)
         return self._to_record(rows[0]) if rows else None
 
+    def summaries(self, *, after_seq: int = 0, run_id: str | None = None, limit: int | None = None) -> list[dict[str, Any]]:
+        """Scores and costs of rollouts after ``after_seq``, without their trajectories."""
+        where = {"run_id": run_id} if run_id else None
+        fields = ("purpose", "reason", "stop_reason", "turns", "input_tokens", "output_tokens", "latency_s")
+        return self._table.project(fields, where, after_seq=after_seq, limit=limit)
+
+    def last_seq(self) -> int:
+        return self._table.last_seq()
+
     def verify(self) -> ChainReport:
         return self._table.verify()
 
@@ -116,7 +126,7 @@ class TraceStore:
             "detail", "force_match", "infra_retries",
         )  # fmt: skip
         columns: dict[str, list[Any]] = {"seq": [], "ts": [], "hash": [], **{name: [] for name in scalar}}
-        for extra in ("submission", "events", "hook_errors", "executed_lines"):
+        for extra in ("submission", "events", "hook_errors", "executed_lines", "flags"):
             columns[extra] = []
         for row in rows:
             columns["seq"].append(row.seq)
@@ -124,7 +134,7 @@ class TraceStore:
             columns["hash"].append(row.hash)
             for name in scalar:
                 columns[name].append(row.payload.get(name))
-            for extra in ("submission", "events", "hook_errors", "executed_lines"):
+            for extra in ("submission", "events", "hook_errors", "executed_lines", "flags"):
                 columns[extra].append(json.dumps(row.payload.get(extra), sort_keys=True))
         Path(path).parent.mkdir(parents=True, exist_ok=True)
         pq.write_table(pa.table(columns), path)

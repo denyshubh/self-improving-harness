@@ -604,6 +604,10 @@ def test_full_experiment_writes_one_comparison_report(tmp_path: Path):
         assert evolved["pass_rate"] > seed["pass_rate"], "the gated loop improves the simulated agent"
         assert report["evolution"]["promoted"]
         assert report["ablations"]
+        assert all(set(row["scores"]) == {"test_id", "test_ood"} for row in report["ablations"] if "scores" in row)
+        assert "at once" in " ".join(report["methods"]["ungated"]["notes"]), "the ungated baseline rewrites modules together"
+        assert report["evolution"]["token_budget"]["seed_version"]
+        assert "unverified_submission" in report["scores"]["seed"]["test_id"]["flag_rates"]
         assert report["integrity"] == {**report["integrity"], "traces": True, "registry": True}
         approvers = {v.approver for v in services.registry.versions() if v.status == "promoted" and v.parent_id}
         assert approvers == {"auto:test-approver"}, "auto-approval is recorded as such in the audit log"
@@ -613,6 +617,8 @@ def test_full_experiment_writes_one_comparison_report(tmp_path: Path):
         assert "Best-of-N" in text
         assert "±" in text
         assert "Search payback" in text
+        assert "Gate token budget (B_tok)" in text
+        assert "unverified_submission %" in text
         assert json.loads((folder / "lineage.json").read_text())["chain"]["ok"]
         assert (folder / "rollouts.parquet").stat().st_size > 0
     assert baselines.matched_n(1000, 1500, 500_000, 500, 5) == 2

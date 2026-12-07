@@ -5,8 +5,10 @@
   submission, with N matched to the evolved harness's compute.
 * ``reflection``: prompt-only reflection. The optimizer model writes guidance appended
   to the system prompt; the harness code never changes.
-* ``ungated``: the optimizer rewrites every module with no diff budget, no blocklist
-  and no promotion gate (only the safety checks needed to load it).
+* ``ungated``: the paper's unconstrained full-harness rewrite. One optimizer session
+  may rewrite all four modules at once, with no diff budget, no blocklist and no
+  promotion gate (only the checks needed to load and run the code). The runtime's
+  per-case budgets still bind (FR-8): they are a safety limit, not a gate.
 """
 
 import json
@@ -15,24 +17,25 @@ from collections import Counter
 from dataclasses import dataclass, field
 from typing import Any
 
-from langchain_core.messages import HumanMessage, SystemMessage
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 
 from controlplane.metrics import SplitStats, compute_stats
 from controlplane.traces import RolloutRecord
-from evolve.diagnoser import Cluster, condense, diagnose
-from evolve.proposer import propose
+from evolve.diagnoser import condense, diagnose
+from evolve.proposer import rewrite_harness
 from evolve.runner import RolloutRequest
 from evolve.services import Services
-from harness_core.contract import MODULE_NAMES
-from harness_core.middleware import message_text, usage_tokens
+from evolve.trace_tools import TraceExplorer
+from harness_core.middleware import finish_chat, message_text, usage_tokens
 from harness_core.store import HarnessRejected
+from harness_core.taskpack import split_roles
+from harness_core.telemetry import chat_span
 
 log = logging.getLogger(__name__)
 
 VOTE_MARKER = "[best-of-n vote]"
 REFLECTION_ROUNDS = 3
 MAX_ADDENDUM_CHARS = 4_000
-UNLIMITED_BUDGET = 1_000_000
 
 
 @dataclass
@@ -141,26 +144,29 @@ specific case, merchant or record IDs, specific amounts, or how answers are scor
 def prompt_reflection(services: Services, run_id: str, version: str) -> MethodResult:
     """Greedy prompt-only reflection: keep a new addendum only if validation improves."""
     result = MethodResult("reflection", version)
+    roles = split_roles(services.taskpack)
     handle = services.models.get("optimizer")
-    best_stats, _, tokens = evaluate(services, run_id, version, "validation", purpose="baseline:reflection")
+    best_stats, _, tokens = evaluate(services, run_id, version, roles.validation, purpose="baseline:reflection")
     result.search_tokens += tokens
     for round_index in range(REFLECTION_ROUNDS):
-        _, records, tokens = evaluate(services, run_id, version, "dev", addendum=result.prompt_addendum, purpose="baseline:reflection")
+        _, records, tokens = evaluate(services, run_id, version, roles.dev, addendum=result.prompt_addendum, purpose="baseline:reflection")
         result.search_tokens += tokens
         failures = [condense(r, max_steps=16) for r in records if not r.passed][:8]
         if not failures:
             break
-        reply = handle.model.invoke(
-            [
-                SystemMessage(content=REFLECTION_PROMPT),
-                HumanMessage(content=json.dumps({"current_guidance": result.prompt_addendum, "failed_examples": failures}, indent=1)),
-            ]
-        )
+        with chat_span(handle.provider, handle.model_id) as chat:
+            reply = handle.model.invoke(
+                [
+                    SystemMessage(content=REFLECTION_PROMPT),
+                    HumanMessage(content=json.dumps({"current_guidance": result.prompt_addendum, "failed_examples": failures}, indent=1)),
+                ]
+            )
+            finish_chat(chat, reply if isinstance(reply, AIMessage) else None)
         result.search_tokens += usage_tokens([reply])
         candidate = message_text(reply.content).strip()[:MAX_ADDENDUM_CHARS]
         if not candidate or candidate == result.prompt_addendum:
             break
-        stats, _, tokens = evaluate(services, run_id, version, "validation", addendum=candidate, purpose="baseline:reflection")
+        stats, _, tokens = evaluate(services, run_id, version, roles.validation, addendum=candidate, purpose="baseline:reflection")
         result.search_tokens += tokens
         if stats.pass_rate > best_stats.pass_rate:
             best_stats, result.prompt_addendum = stats, candidate
@@ -171,45 +177,41 @@ def prompt_reflection(services: Services, run_id: str, version: str) -> MethodRe
 
 
 def ungated_rewrite(services: Services, run_id: str, version: str) -> MethodResult:
-    """Let the optimizer rewrite each module in turn with no budget, blocklist or gate."""
+    """One optimizer session rewrites any or all modules at once, with no budget, blocklist or gate."""
     result = MethodResult("ungated", version)
-    _, records, tokens = evaluate(services, run_id, version, "dev", purpose="baseline:ungated")
+    dev = split_roles(services.taskpack).dev
+    _, records, tokens = evaluate(services, run_id, version, dev, purpose="baseline:ungated")
     result.search_tokens += tokens
     harness = services.harnesses.get(version)
+    evolution = services.settings.evolution
     clusters, evidence, tokens = diagnose(
-        records=records, history=[], harness=harness, max_clusters=services.settings.evolution.max_clusters,
-        mode=services.settings.evolution.diagnoser,
-        handle=services.models.get("optimizer") if services.settings.evolution.diagnoser == "llm" else None,
+        records=records, history=[], harness=harness, max_clusters=evolution.max_clusters, mode=evolution.diagnoser,
+        handle=services.models.get("optimizer") if evolution.diagnoser == "llm" else None,
+        max_model_calls=evolution.diagnoser_max_model_calls,
     )  # fmt: skip
     result.search_tokens += tokens
     if not clusters:
         result.notes.append("no failures to work from")
         return result
-    top = clusters[0]
-    for module in MODULE_NAMES:
-        cluster = Cluster.model_validate({**top.model_dump(), "label": "harness_fault", "suspect_module": module})
-        proposal = propose(
-            harness=harness, cluster=cluster, evidence=evidence.get(top.cluster_id, []), budget=UNLIMITED_BUDGET,
-            blocked_literals=frozenset(), blocked_patterns=(), submit_tool_name=services.taskpack.submit_tool_name,
-            handle=services.models.get("optimizer"), max_attempts=1,
-            max_model_calls=services.settings.evolution.proposer_max_model_calls,
-        )  # fmt: skip
-        result.search_tokens += proposal.tokens
-        if not proposal.ok:
-            result.notes.append(f"{module}: no usable rewrite ({'; '.join(proposal.report.issues[:2])})")
-            continue
-        try:
-            child = services.harnesses.put(
-                harness.spec.child(harness.version_id), {**harness.sources, proposal.filename: proposal.new_source}
-            )
-        except HarnessRejected as exc:
-            result.notes.append(f"{module}: rejected by static checks ({exc})")
-            continue
-        services.registry.register_version(
-            child.version_id, parent_id=harness.version_id, module=module, diff=proposal.report.diff,
-            diagnosis={"baseline": "ungated full rewrite", "signature": top.signature}, actor="baseline:ungated", run_id=run_id,
-        )  # fmt: skip
-        result.notes.append(f"{module}: rewritten ({proposal.report.changed_lines} changed lines)")
-        harness = child
-    result.harness_version = harness.version_id
+    rewrite = rewrite_harness(
+        harness=harness, clusters=clusters, evidence=evidence, submit_tool_name=services.taskpack.submit_tool_name,
+        handle=services.models.get("optimizer"), max_model_calls=evolution.proposer_max_model_calls,
+        explorer=TraceExplorer(records, version),
+    )  # fmt: skip
+    result.search_tokens += rewrite.tokens
+    if not rewrite.ok:
+        result.notes.append(f"no usable rewrite ({'; '.join(rewrite.report.issues[:2])})")
+        return result
+    try:
+        child = services.harnesses.put(harness.spec.child(harness.version_id), rewrite.sources)
+    except HarnessRejected as exc:
+        result.notes.append(f"rejected by static checks ({exc})")
+        return result
+    changed = sorted(name for name, text in rewrite.sources.items() if text != harness.sources.get(name))
+    services.registry.register_version(
+        child.version_id, parent_id=harness.version_id, module=None, diff=rewrite.report.diff,
+        diagnosis={"baseline": "ungated full rewrite", "files": changed, "summary": rewrite.summary}, actor="baseline:ungated", run_id=run_id,
+    )  # fmt: skip
+    result.notes.append(f"rewrote {', '.join(changed)} at once ({rewrite.report.changed_lines} changed lines)")
+    result.harness_version = child.version_id
     return result

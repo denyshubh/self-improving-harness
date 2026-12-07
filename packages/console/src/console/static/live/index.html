@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Live view · self-improving harness</title>
+<link rel="stylesheet" href="/static/live/live.css">
+<script type="importmap">
+{ "imports": {
+  "three": "/static/vendor/three/build/three.module.js",
+  "three/addons/": "/static/vendor/three/addons/",
+  "gsap": "/static/vendor/gsap/index.js"
+} }
+</script>
+</head>
+<body>
+<div id="scene" aria-hidden="true"></div>
+
+<header class="top">
+  <a class="brand" href="/" title="Back to the console"><b>Self-improving harness</b><span>How the AI’s playbook gets better</span></a>
+  <div class="modes" role="group" aria-label="Mode">
+    <button id="mode-live" class="on">Live</button>
+    <button id="mode-tour">Guided tour</button>
+  </div>
+  <span id="status" class="pill">Loading</span>
+  <span id="catchup" class="pill pill-quiet" hidden>Catching up…</span>
+  <span class="grow"></span>
+  <label class="check"><input type="checkbox" id="tech"> Technical names</label>
+  <button id="details" aria-expanded="false">Details</button>
+</header>
+
+<aside class="quality" aria-label="Quality so far">
+  <h2>Quality so far</h2>
+  <div class="q-row">
+    <div><b id="q-now">–</b><small id="q-version">No playbook yet</small><small id="q-delta"></small></div>
+    <div id="q-bars" class="bars" role="img" aria-label="Share of cases right, by playbook version"></div>
+  </div>
+</aside>
+
+<aside id="drawer" class="drawer" hidden aria-label="Details for engineers">
+  <h2>Run</h2>
+  <select id="run-select" aria-label="Run"></select>
+  <ul id="d-run" class="plain"></ul>
+  <h2>Failure clusters</h2>
+  <ul id="d-causes" class="plain causes"></ul>
+  <h2>Gate checks</h2>
+  <ul id="d-checks" class="plain checks"></ul>
+  <h2>Activity</h2>
+  <ul id="d-feed" class="plain feed"></ul>
+</aside>
+
+<footer class="story">
+  <nav class="steps" aria-label="Steps of the loop">
+    <span id="round" class="round"></span>
+    <ol id="steps"></ol>
+  </nav>
+  <section id="caption" class="caption" aria-live="polite">
+    <div id="cap-text">
+      <p id="cap-main"></p>
+      <p id="cap-sub"></p>
+      <p id="cap-live" hidden></p>
+    </div>
+    <div class="tour">
+      <button id="tour-back" aria-label="Previous step">Back</button>
+      <button id="tour-play">Play</button>
+      <button id="tour-next" class="primary" aria-label="Next step">Next</button>
+      <span id="tour-pos"></span>
+    </div>
+    <button id="tour-hint" class="primary" hidden>Walk through this run</button>
+  </section>
+</footer>
+
+<div id="notice" class="notice" hidden>
+  <p>No run yet.</p>
+  <code>recon init</code><code>recon --live evolve start</code>
+</div>
+<script type="module" src="/static/live/live.js"></script>
+</body>
+</html>

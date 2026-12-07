@@ -5,7 +5,7 @@ import statistics
 from collections import Counter
 from collections.abc import Iterable
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 from controlplane.traces import RolloutRecord
 
@@ -29,6 +29,8 @@ class SplitStats(BaseModel):
     hook_errors: int
     latency_p95_s: float
     reasons: dict[str, int]
+    # Rate of each task-pack process flag (for example "submitted unverified"), mean over seeds.
+    flag_rates: dict[str, float] = Field(default_factory=dict)
 
     @classmethod
     def empty(cls) -> SplitStats:
@@ -63,6 +65,11 @@ def compute_stats(rollouts: Iterable[RolloutRecord]) -> SplitStats:
     force_rates = [sum(r.force_match for r in group) / len(group) for group in by_seed.values()]
     token_means = [sum(r.total_tokens for r in group) / len(group) for group in by_seed.values()]
     total_tokens = sum(r.total_tokens for r in everything)
+    flag_names = sorted({name for r in everything for name in r.flags})
+    flag_rates = {
+        name: statistics.fmean(sum(r.flags.get(name, False) for r in group) / len(group) for group in by_seed.values())
+        for name in flag_names
+    }
     solved = sum(r.passed for r in everything)
     return SplitStats(
         n_cases=len({r.case_id for r in everything}),
@@ -79,4 +86,5 @@ def compute_stats(rollouts: Iterable[RolloutRecord]) -> SplitStats:
         hook_errors=sum(len(r.hook_errors) for r in everything),
         latency_p95_s=_p95([r.latency_s for r in everything]),
         reasons=dict(sorted(Counter(r.reason for r in everything).items())),
+        flag_rates=flag_rates,
     )

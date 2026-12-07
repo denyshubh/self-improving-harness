@@ -30,7 +30,7 @@ from typing import Any
 
 from langchain.agents.middleware.types import AgentMiddleware, hook_config
 from langchain_core.messages import AIMessage, AnyMessage, HumanMessage, SystemMessage, ToolMessage
-from opentelemetry.trace import Status, StatusCode
+from opentelemetry.trace import Span
 
 from harness_core.contract import Message
 from harness_core.session import HarnessSession
@@ -38,12 +38,13 @@ from harness_core.taskpack import SubmissionSink
 from harness_core.telemetry import (
     ATTR_CASE_ID,
     ATTR_HARNESS_VERSION,
-    ATTR_INPUT_TOKENS,
-    ATTR_MODEL,
     ATTR_MODULE,
-    ATTR_OUTPUT_TOKENS,
-    ATTR_TOOL,
-    get_tracer,
+    ATTR_TOOL_STATUS,
+    ATTR_TURN,
+    ChatCall,
+    chat_span,
+    mark_error,
+    tool_span,
 )
 
 EVENT_TEXT_LIMIT = 20_000
@@ -166,6 +167,8 @@ class HarnessMiddleware(AgentMiddleware):
         sink: SubmissionSink,
         submit_tool_name: str,
         model_name: str,
+        provider: str = "anthropic",
+        request_model: str | None = None,
     ) -> None:
         super().__init__()
         self.tools = []
@@ -177,12 +180,9 @@ class HarnessMiddleware(AgentMiddleware):
         self._submit = submit_tool_name
         self._view: list[Message] | None = None
         self._refused = False
-        self._tracer = get_tracer()
-        self._attrs = {
-            ATTR_HARNESS_VERSION: session.harness.version_id,
-            ATTR_CASE_ID: case_id,
-            ATTR_MODEL: model_name,
-        }
+        self._provider = provider
+        self._request_model = request_model or model_name
+        self._attrs = {ATTR_HARNESS_VERSION: session.harness.version_id, ATTR_CASE_ID: case_id}
 
     def _state(self, messages: list[Message]) -> dict[str, Any]:
         return {
@@ -238,19 +238,10 @@ class HarnessMiddleware(AgentMiddleware):
         elif self._rec.history_rewritten:
             request = request.override(messages=from_neutral(to_neutral(request.messages)))
         turn = self._rec.turns
-        with self._tracer.start_as_current_span("harness.model_call", attributes=self._attrs) as span:
-            span.set_attribute("harness.turn", turn)
-            try:
-                response = handler(request)
-            except Exception as exc:
-                span.set_status(Status(StatusCode.ERROR, type(exc).__name__))
-                raise
-            result = getattr(response, "result", None) or [response]
-            ai = next((m for m in result if isinstance(m, AIMessage)), None)
-            usage = (ai.usage_metadata if ai is not None else None) or {}
-            tokens_in, tokens_out = int(usage.get("input_tokens", 0)), int(usage.get("output_tokens", 0))
-            span.set_attribute(ATTR_INPUT_TOKENS, tokens_in)
-            span.set_attribute(ATTR_OUTPUT_TOKENS, tokens_out)
+        with chat_span(self._provider, self._request_model, {**self._attrs, ATTR_TURN: turn}) as chat:
+            response = handler(request)
+            ai = response_message(response)
+            tokens_in, tokens_out = finish_chat(chat, ai)
         self._rec.turns += 1
         self._rec.input_tokens += tokens_in
         self._rec.output_tokens += tokens_out
@@ -301,8 +292,7 @@ class HarnessMiddleware(AgentMiddleware):
         state = self._state(to_neutral(list(raw_state.get("messages", []))))
         neutral_call = {"id": call_id, "name": name, "args": args}
         event: dict[str, Any] = {"type": "tool", "turn": self._rec.turns, "name": name, "args": args, "modules": []}
-        attrs = {**self._attrs, ATTR_TOOL: name}
-        with self._tracer.start_as_current_span("harness.tool_call", attributes=attrs) as span:
+        with tool_span(name, call_id or None, {**self._attrs, ATTR_TURN: self._rec.turns}) as span:
             pre = self._session.pre_tool(state, neutral_call)
             event["modules"] += list(pre.touched)
             if pre.block:
@@ -332,8 +322,64 @@ class HarnessMiddleware(AgentMiddleware):
                 event.update(status="command", content="")
             return self._finish_tool(span, event, result)
 
-    def _finish_tool(self, span: Any, event: dict[str, Any], result: Any) -> Any:
+    def _finish_tool(self, span: Span, event: dict[str, Any], result: Any) -> Any:
         span.set_attribute(ATTR_MODULE, ",".join(dict.fromkeys(event["modules"])) or "none")
-        span.set_attribute("harness.tool_status", str(event.get("status")))
+        span.set_attribute(ATTR_TOOL_STATUS, str(event.get("status")))
+        if event.get("status") == "error":
+            mark_error(span, "tool_error")
         self._rec.add(event)
+        return result
+
+
+def response_message(response: Any) -> AIMessage | None:
+    """The AI message in a model-call response (a ModelResponse or a bare message)."""
+    result = getattr(response, "result", None) or [response]
+    return next((m for m in result if isinstance(m, AIMessage)), None)
+
+
+def finish_chat(chat: ChatCall, ai: AIMessage | None) -> tuple[int, int]:
+    """Record what a model response reported on its ``chat`` span. Returns input and output tokens."""
+    usage: dict[str, Any] = dict((ai.usage_metadata if ai is not None else None) or {})
+    tokens_in, tokens_out = int(usage.get("input_tokens", 0)), int(usage.get("output_tokens", 0))
+    details = dict(usage.get("input_token_details") or {})
+    metadata = dict((ai.response_metadata if ai is not None else None) or {})
+    stop_reason = metadata.get("stop_reason") or metadata.get("finish_reason")
+    chat.finish(
+        response_model=metadata.get("model_name") or metadata.get("model"),
+        response_id=metadata.get("id") or (ai.id if ai is not None else None),
+        finish_reasons=[str(stop_reason)] if stop_reason else [],
+        input_tokens=tokens_in,
+        output_tokens=tokens_out,
+        cache_read_tokens=details.get("cache_read"),
+        cache_creation_tokens=details.get("cache_creation"),
+    )
+    return tokens_in, tokens_out
+
+
+class GenAITelemetryMiddleware(AgentMiddleware):
+    """``chat`` and ``execute_tool`` spans, per the GenAI conventions, for any LangChain agent.
+
+    The task agent gets these from :class:`HarnessMiddleware`; the optimizer agents
+    (diagnoser, proposer, rewriter) add this one.
+    """
+
+    def __init__(self, *, provider: str, request_model: str, attributes: dict[str, Any] | None = None) -> None:
+        super().__init__()
+        self.tools = []
+        self._provider = provider
+        self._request_model = request_model
+        self._attrs = dict(attributes or {})
+
+    def wrap_model_call(self, request: Any, handler: Any) -> Any:
+        with chat_span(self._provider, self._request_model, self._attrs) as chat:
+            response = handler(request)
+            finish_chat(chat, response_message(response))
+        return response
+
+    def wrap_tool_call(self, request: Any, handler: Any) -> Any:
+        call = request.tool_call
+        with tool_span(call["name"], str(call.get("id") or "") or None, self._attrs) as span:
+            result = handler(request)
+            if isinstance(result, ToolMessage) and result.status == "error":
+                mark_error(span, "tool_error")
         return result

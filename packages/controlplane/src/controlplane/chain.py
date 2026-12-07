@@ -130,6 +130,31 @@ class ChainedTable:
             Row(r[0], r[1], dict(zip(self.columns, r[2 : 2 + width], strict=True)), json.loads(r[2 + width]), r[3 + width]) for r in rows
         ]
 
+    def project(
+        self, fields: tuple[str, ...], where: dict[str, Any] | None = None, *, after_seq: int = 0, limit: int | None = None
+    ) -> list[dict[str, Any]]:
+        """Rows after ``after_seq`` as dicts of the indexed columns plus the named top-level
+        payload fields, read with ``json_extract`` so large payloads are never loaded."""
+        where = where or {}
+        unknown = set(where) - set(self.columns)
+        if unknown or not all(_NAME.match(name) for name in fields):
+            raise ValueError(f"unknown columns {sorted(unknown)} or invalid field names")
+        clause = "".join(f" AND {column} = ?" for column in where)
+        cols = "".join(f", {c}" for c in self.columns)
+        extracts = "".join(f", json_extract(payload, '$.{name}')" for name in fields)
+        sql = f"SELECT seq, ts{cols}{extracts} FROM {self.table} WHERE seq > ?{clause} ORDER BY seq"  # noqa: S608
+        if limit is not None:
+            sql += f" LIMIT {int(limit)}"
+        with self._connect() as connection:
+            rows = connection.execute(sql, (int(after_seq), *where.values())).fetchall()
+        names = ("seq", "ts", *self.columns, *fields)
+        return [dict(zip(names, row, strict=True)) for row in rows]
+
+    def last_seq(self) -> int:
+        with self._connect() as connection:
+            last = connection.execute(f"SELECT MAX(seq) FROM {self.table}").fetchone()  # noqa: S608
+        return int(last[0] or 0)
+
     def head(self) -> str:
         with self._connect() as connection:
             last = connection.execute(f"SELECT hash FROM {self.table} ORDER BY seq DESC LIMIT 1").fetchone()  # noqa: S608

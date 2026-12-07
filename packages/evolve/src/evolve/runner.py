@@ -20,7 +20,18 @@ from evolve.models import ConfigError, ModelFactory, is_config_error, is_infra_e
 from harness_core.middleware import EpisodeLimits
 from harness_core.runtime import EpisodeResult, run_episode
 from harness_core.store import HarnessStore, LoadedHarness
-from harness_core.taskpack import Case, TaskPack, VerifierClient
+from harness_core.taskpack import Case, TaskPack, VerifierClient, process_flags
+from harness_core.telemetry import (
+    ATTR_HARNESS_VERSION,
+    ATTR_MODEL,
+    ATTR_PURPOSE,
+    ATTR_RUN_ID,
+    ATTR_SPLIT,
+    internal_span,
+    record_episode,
+    record_hook_errors,
+    record_rollout_tokens,
+)
 
 log = logging.getLogger(__name__)
 
@@ -84,7 +95,16 @@ class RolloutRunner:
 
     def run(self, request: RolloutRequest) -> BatchResult:
         """Run the batch to completion, or raise ``BudgetExhausted`` / ``RolloutIncomplete``."""
-        return asyncio.run(self._run(request))
+        attrs = {
+            ATTR_PURPOSE: request.purpose, ATTR_SPLIT: request.split, ATTR_HARNESS_VERSION: request.harness_version,
+            ATTR_RUN_ID: request.run_id, ATTR_MODEL: self._models.get(request.model_role).model_id,
+        }  # fmt: skip
+        with internal_span("rollout batch", attrs) as span:
+            # asyncio.run starts from a copy of this context, so episode spans nest under this one.
+            result = asyncio.run(self._run(request))
+            span.set_attributes({"harness.rollouts.executed": result.executed, "harness.rollouts.cached": result.cached,
+                                 "harness.rollouts.new_tokens": result.new_tokens})  # fmt: skip
+            return result
 
     async def _run(self, request: RolloutRequest) -> BatchResult:
         harness = self._harnesses.get(request.harness_version)
@@ -108,7 +128,7 @@ class RolloutRunner:
             key = cache_key(request.harness_version, case.case_id, seed, model_name, self._dataset_hash, request.prompt_addendum)
             if request.use_cache and (hit := await asyncio.to_thread(self._traces.cached, key)) is not None:
                 with lock:
-                    result.records.append(hit)
+                    result.records.append(self.annotate(hit))
                     result.cached += 1
                 return
             async with semaphore:
@@ -151,6 +171,16 @@ class RolloutRunner:
             result.invariant_problems += await asyncio.to_thread(self._verifier.run_invariants, submissions)
         return result
 
+    def annotate(self, record: RolloutRecord) -> RolloutRecord:
+        """Fill in the pack's process flags on a rollout stored before the pack defined them."""
+        if record.flags or getattr(self._taskpack, "process_flags", None) is None:
+            return record
+        try:
+            case = self._taskpack.get_case(record.case_id)
+        except KeyError:
+            return record
+        return record.model_copy(update={"flags": process_flags(self._taskpack, case, record.submission, record.events)})
+
     def _run_case(self, request: RolloutRequest, harness: LoadedHarness, case: Case, seed: int, model_name: str) -> RolloutRecord:
         handle = self._models.get(request.model_role, seed)
         runner_cfg = self._settings.runner
@@ -166,6 +196,8 @@ class RolloutRunner:
                     limits=self._limits,
                     prompt_addendum=request.prompt_addendum,
                     extra_middleware=handle.middleware,
+                    provider=handle.provider,
+                    request_model=handle.model_id,
                 )
                 break
             except Exception as exc:
@@ -188,6 +220,14 @@ class RolloutRunner:
         if episode.turns == 0 and episode.stop_reason == "ended" and not episode.events:
             raise EpisodeAborted(f"{case.case_id}: the episode ended before any model call")
         verdict = self._verifier.verify(case.case_id, episode.submission, episode.stop_reason)
+        record_episode(
+            outcome="passed" if verdict.passed else "failed", reason=verdict.reason, split=case.split,
+            harness_version=harness.version_id, request_model=handle.model_id, provider=handle.provider, duration_s=episode.latency_s,
+        )  # fmt: skip
+        record_rollout_tokens(
+            purpose=request.purpose, input_tokens=episode.input_tokens, output_tokens=episode.output_tokens, request_model=handle.model_id
+        )
+        record_hook_errors([str(e.get("module")) for e in episode.hook_errors], harness.version_id)
         return self._traces.record(
             RolloutRecord(
                 run_id=request.run_id,
@@ -213,6 +253,7 @@ class RolloutRunner:
                 events=episode.events,
                 hook_errors=episode.hook_errors,
                 executed_lines=episode.executed_lines,
+                flags=process_flags(self._taskpack, case, episode.submission, episode.events),
                 infra_retries=retries,
             )
         )

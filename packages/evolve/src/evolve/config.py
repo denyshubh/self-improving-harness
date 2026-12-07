@@ -76,6 +76,10 @@ class EvolutionConfig(_Section):
     diff_budget_decay: float = Field(default=0.8, gt=0, le=1)
     diff_budget_min: int = Field(default=15, ge=1)
     max_clusters: int = Field(default=5, ge=1, le=5)
+    # A cluster must span this many distinct dev cases before a patch is written for it:
+    # a patch is tied to a recurring failure, never to one slip.
+    min_cluster_cases: int = Field(default=2, ge=1)
+    diagnoser_max_model_calls: int = Field(default=10, ge=2)
     proposer_attempts: int = Field(default=2, ge=1)
     proposer_max_model_calls: int = Field(default=30, ge=2)
     diagnoser: Literal["llm", "heuristic"] = "llm"
@@ -84,12 +88,27 @@ class EvolutionConfig(_Section):
 
 
 class GateConfig(_Section):
+    # Absolute ceiling on mean tokens per validation case.
     max_mean_tokens_per_case: int = Field(default=300_000, ge=1)
+    # The paper's runtime budget B_tok, relative to the lineage's seed harness: a promoted
+    # harness may not cost more per case than this multiple of the seed's measured
+    # validation mean. The effective budget is the lower of the two. None turns it off.
+    max_tokens_ratio_to_seed: float | None = Field(default=1.0, gt=0)
     min_improvement: float = Field(default=0.0, ge=0, le=1)
+    # Also require no regression on dev, and that the patch ran on the cluster it targets.
+    # Dev rollouts are spent only once the validation checks pass.
+    check_dev: bool = True
 
 
 class TelemetryConfig(_Section):
-    exporter: Literal["none", "console"] = "none"
+    # "otlp" sends traces, metrics and logs over OTLP/HTTP; the standard OTEL_EXPORTER_OTLP_*
+    # variables set the endpoint and headers, and OTEL_<SIGNAL>_EXPORTER overrides per signal.
+    exporter: Literal["none", "console", "otlp"] = "none"
+    service_name: str = "recon-agent"
+    metric_export_interval_s: float = Field(default=60.0, gt=0)
+    # Also send spans over OTLP/HTTP to this base URL (the console's live view), next to
+    # whatever `exporter` sends. `recon --live` sets it to the console's address.
+    live_endpoint: str | None = None
 
 
 class ConsoleConfig(_Section):

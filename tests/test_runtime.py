@@ -8,6 +8,7 @@ from opentelemetry import trace
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+from opentelemetry.trace import SpanKind, StatusCode
 
 from harness_core.middleware import EpisodeLimits, from_neutral, to_neutral
 from harness_core.runtime import run_episode
@@ -53,13 +54,37 @@ def test_submission_ends_episode_and_is_recorded(pack, seed_harness, spans):
     assert result.input_tokens == 200
     assert [e["type"] for e in result.events] == ["model", "tool", "model", "tool", "stop"]
     assert result.executed_lines["control.py"]
-    finished = spans.get_finished_spans()
-    names = {span.name for span in finished}
-    assert {"harness.model_call", "harness.tool_call"} <= names
-    tagged = [s for s in finished if s.attributes.get("case.id") == case.case_id]
-    assert tagged
-    assert all(s.attributes["harness.version"] == seed_harness.version_id for s in tagged)
-    assert any(s.attributes.get("harness.module") == "none" for s in tagged if s.name == "harness.tool_call")
+    finished = [s for s in spans.get_finished_spans() if s.attributes.get("harness.case.id") == case.case_id]
+    by_name = {span.name: span for span in finished}
+    # OpenTelemetry GenAI semantic conventions: span names, kinds and attributes.
+    agent, chat = by_name["invoke_agent recon"], by_name["chat scripted"]
+    tool = by_name["execute_tool get_merchant_profile"]
+    assert agent.kind == SpanKind.INTERNAL
+    assert chat.kind == SpanKind.CLIENT
+    assert tool.kind == SpanKind.INTERNAL
+    assert agent.attributes["gen_ai.operation.name"] == "invoke_agent"
+    assert agent.attributes["gen_ai.agent.name"] == "recon"
+    assert agent.attributes["gen_ai.agent.version"] == seed_harness.version_id
+    assert agent.attributes["gen_ai.conversation.id"].startswith(case.case_id)
+    assert agent.attributes["harness.stop_reason"] == "submitted"
+    assert chat.attributes["gen_ai.operation.name"] == "chat"
+    assert chat.attributes["gen_ai.provider.name"] == "anthropic"
+    assert chat.attributes["gen_ai.request.model"] == "scripted"
+    assert chat.attributes["gen_ai.usage.input_tokens"] == 100
+    assert chat.attributes["gen_ai.usage.output_tokens"] > 0
+    assert chat.parent is not None
+    assert chat.parent.span_id == agent.context.span_id
+    assert tool.attributes["gen_ai.operation.name"] == "execute_tool"
+    assert tool.attributes["gen_ai.tool.name"] == "get_merchant_profile"
+    assert tool.attributes["gen_ai.tool.call.id"] == "t1"
+    assert tool.attributes["gen_ai.tool.type"] == "function"
+    assert tool.attributes["harness.module"] == "none"
+    assert tool.attributes["harness.tool.status"] == "success"
+    assert all(s.attributes["harness.version"] == seed_harness.version_id for s in finished)
+    assert all(s.status.status_code != StatusCode.ERROR for s in finished)
+    assert not any(
+        key.startswith(("gen_ai.input", "gen_ai.output", "gen_ai.tool.call.arguments")) for s in finished for key in s.attributes
+    ), "message content is opt-in under the conventions and is never recorded"
 
 
 def test_seed_turn_limit_stops_without_submission(pack, seed_harness):

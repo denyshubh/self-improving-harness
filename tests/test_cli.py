@@ -18,8 +18,11 @@ def cli_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setenv("RECON_MODELS__PROVIDER", "simulated")
     monkeypatch.setenv("RECON_EVOLUTION__DIAGNOSER", "heuristic")
     monkeypatch.setenv("RECON_EVOLUTION__MAX_ROUNDS", "1")
+    monkeypatch.setenv("RECON_EVOLUTION__SCHEDULER", "largest")  # the default bandit samples at random; these tests assert one patch
     monkeypatch.setenv("RECON_RUNNER__N_SEEDS", "1")
     monkeypatch.setenv("RECON_TASKPACK__PAGE_SIZE", "50")  # short lookups keep the simulated loop fast
+    # The simulated analyst's costs are uncalibrated; the strict 1.0 default has its own test.
+    monkeypatch.setenv("RECON_GATE__MAX_TOKENS_RATIO_TO_SEED", "1.5")
     return tmp_path
 
 

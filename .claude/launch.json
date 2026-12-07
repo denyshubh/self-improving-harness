@@ -1,0 +1,18 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "console",
+      "runtimeExecutable": "uvx",
+      "runtimeArgs": [
+        "--from",
+        "uv==0.13.10",
+        "uv",
+        "run",
+        "recon",
+        "console"
+      ],
+      "port": 8321
+    }
+  ]
+}

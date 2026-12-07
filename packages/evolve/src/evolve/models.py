@@ -29,6 +29,13 @@ class ModelHandle:
     model: BaseChatModel
     name: str
     middleware: Sequence[AgentMiddleware] = ()
+    # For telemetry (gen_ai.provider.name, gen_ai.request.model).
+    provider: str = "anthropic"
+    request_model: str = ""
+
+    @property
+    def model_id(self) -> str:
+        return self.request_model or self.name
 
 
 def load_taskpack_factory(settings: Settings) -> Any:
@@ -74,11 +81,11 @@ class ModelFactory:
             if role == "optimizer":
                 from evolve.simulation import SimulatedOptimizer
 
-                return ModelHandle(SimulatedOptimizer(), self.name(role))
+                return ModelHandle(SimulatedOptimizer(), self.name(role), provider="simulated", request_model=models.model_id(role))
             simulate: Any = getattr(self._taskpack, "simulated_model", None)
             if simulate is None:
                 raise ConfigError(f"task pack {self._taskpack.name!r} has no simulated model")
-            return ModelHandle(simulate(role, seed), self.name(role))
+            return ModelHandle(simulate(role, seed), self.name(role), provider="simulated", request_model=models.model_id(role))
 
         from langchain_anthropic import ChatAnthropic
         from langchain_anthropic.middleware import AnthropicPromptCachingMiddleware
@@ -97,14 +104,20 @@ class ModelFactory:
                 "could not create the Anthropic client. Export ANTHROPIC_API_KEY, or set RECON_MODELS__PROVIDER=simulated to run offline."
             ) from exc
         middleware = (AnthropicPromptCachingMiddleware(),) if models.prompt_caching else ()
-        return ModelHandle(model, self.name(role), middleware)
+        return ModelHandle(model, self.name(role), middleware, provider="anthropic", request_model=models.model_id(role))
 
 
 def limited_middleware(max_model_calls: int, handle: ModelHandle) -> list[Any]:
-    """Middleware for an optimizer agent: a hard cap on model calls plus the model's own."""
+    """Middleware for an optimizer agent: a hard cap on model calls, GenAI telemetry, plus the model's own."""
     from langchain.agents.middleware import ModelCallLimitMiddleware
 
-    return [ModelCallLimitMiddleware(run_limit=max_model_calls, exit_behavior="end"), *handle.middleware]
+    from harness_core.middleware import GenAITelemetryMiddleware
+
+    return [
+        ModelCallLimitMiddleware(run_limit=max_model_calls, exit_behavior="end"),
+        GenAITelemetryMiddleware(provider=handle.provider, request_model=handle.model_id),
+        *handle.middleware,
+    ]
 
 
 RETRYABLE_STATUS = frozenset({408, 409, 429, 529})

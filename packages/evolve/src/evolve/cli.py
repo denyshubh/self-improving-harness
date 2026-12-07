@@ -161,6 +161,7 @@ def cmd_console(settings: Settings, args: argparse.Namespace) -> int:
 
     from console.app import create_app
 
+    print(f"console: http://{settings.console.host}:{settings.console.port}  live 3D view: /live", file=sys.stderr)
     uvicorn.run(create_app(settings), host=settings.console.host, port=settings.console.port, log_level="info")
     return 0
 
@@ -168,6 +169,7 @@ def cmd_console(settings: Settings, args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="recon", description="Self-improving reconciliation agent")
     parser.add_argument("--verbose", action="store_true")
+    parser.add_argument("--live", action="store_true", help="also send OpenTelemetry spans to the console's live 3D view (/live)")
     sub = parser.add_subparsers(dest="command", required=True)
 
     p = sub.add_parser("init", help="generate the synthetic dataset and register the seed harness")
@@ -230,7 +232,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             raise ConfigError(f"`recon registry {args.action}` needs a version")
         if args.command == "registry" and args.action == "diff" and not args.other:
             raise ConfigError("`recon registry diff` needs two versions")
-        return int(args.func(load_settings(), args))
+        settings = load_settings()
+        if args.live and not settings.telemetry.live_endpoint:
+            console = f"http://{settings.console.host}:{settings.console.port}"
+            settings = load_settings(telemetry={**settings.telemetry.model_dump(), "live_endpoint": console})
+        return int(args.func(settings, args))
     except (ConfigError, RegistryError, BudgetExhausted, RolloutIncomplete, KeyError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2

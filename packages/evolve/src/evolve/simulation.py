@@ -3,8 +3,8 @@
 It drives the real proposer agent, tools and checks with two canned repairs so the
 whole evolution loop can run without an API key: raising a fixed turn limit in the
 control module, and making the verify module send the agent back when it stops
-without submitting. Any other request ends without an edit, which the loop records as
-a failed proposal.
+without submitting. Asked for a full rewrite, it applies both at once. Any other
+request ends without an edit, which the loop records as a failed proposal.
 """
 
 import json
@@ -18,6 +18,7 @@ from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMe
 from langchain_core.outputs import ChatGeneration, ChatResult
 
 _TARGET = re.compile(r"target_module: (\w+)\ntarget_file: (\S+)")
+_REWRITE = re.compile(r"^target_files: (.+)$", re.MULTILINE)
 _LIMIT = re.compile(r"^(TURN_LIMIT\s*=\s*)(\d+)", re.MULTILINE)
 
 _VERIFY_REPAIR = '''\
@@ -62,6 +63,8 @@ class SimulatedOptimizer(BaseChatModel):
 
     def _decide(self, messages: list[BaseMessage]) -> AIMessage:
         brief = next((m for m in messages if isinstance(m, HumanMessage)), None)
+        if brief is not None and _REWRITE.search(_text(brief)):
+            return self._rewrite(messages)
         target = _TARGET.search(_text(brief)) if brief else None
         if target is None:
             return AIMessage(content="No edit proposed.")
@@ -85,6 +88,21 @@ class SimulatedOptimizer(BaseChatModel):
         return AIMessage(
             content=f"Edited the {module} module to address the diagnosed stop behaviour. Checks: {results['run_checks'][:120]}"
         )
+
+    def _rewrite(self, messages: list[BaseMessage]) -> AIMessage:
+        done = [m for m in messages if isinstance(m, ToolMessage)]
+        names = [m.name for m in done]
+        if "read_file" not in names:
+            return self._call("read_file", {"name": "control.py"}, 1)
+        if "write_file" not in names:
+            control = next(_text(m) for m in done if m.name == "read_file")
+            patched = _LIMIT.sub(lambda m: f"{m.group(1)}{int(m.group(2)) * 2}", control, count=1)
+            return self._call("write_file", {"name": "control.py", "content": patched}, 2)
+        if names.count("write_file") == 1:
+            return self._call("write_file", {"name": "verify.py", "content": _VERIFY_REPAIR}, 3)
+        if "run_checks" not in names:
+            return self._call("run_checks", {}, 4)
+        return AIMessage(content="Rewrote the control and verify modules together.")
 
     @staticmethod
     def _call(name: str, args: dict[str, Any], index: int) -> AIMessage:
